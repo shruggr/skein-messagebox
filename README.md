@@ -95,3 +95,42 @@ handles: {}, keys: {<hex>: <handle>}}`, then `POST /kernel/head` `{name: "onboar
 skein's `gohost/slice` `TestMessagebox` and `gohost/cmd/skein` `TestBinaryMessagebox` do exactly that and
 run the stock `@bsv/message-box-client` and 1sat-sdk's relay against it (`SKEIN_MESSAGEBOX_DIR`,
 `SKEIN_NODE_MODULES`, `SKEIN_1SAT_SDK_DIR`).
+
+## The live channel: the messagebox server (`server/`)
+
+`server/` is a Go module: the stock skein host (`gohost/host`) plus the standard MessageBox LIVE channel,
+the Socket.IO endpoint through which the stock `@bsv/message-box-client` gets new deliveries pushed
+(`listenForLiveMessages`, `joinRoom`). Package `server/live`; binary `server/cmd/skein-messagebox`.
+
+- The socket is for SUBSCRIBING to new deliveries only, a host-side service: nothing that arrives on it
+  is handed to the kernel, nothing in it writes to an instance.
+- Login and signing: go-sdk `auth.Peer`, plugged into Socket.IO by go-messagebox-server's
+  `pkg/livesocket`, signing with the instance's own key (the key its HTTP answers are signed with).
+- The namespace is the messagebox URL's path: `/messagebox` at an instance's own host name
+  (`https://accounts.example/messagebox`), or `/@<handle>/messagebox`; Engine.IO at `/socket.io/`.
+- A socket may join only its own key's rooms (`<key>-<box>`). A socket `sendMessage` is refused with
+  `sendMessageAck-<roomId> {status: "error", code: "ERR_SEND_REQUIRES_AUTHFETCH"}`; the stock client then
+  sends over HTTP at once. Acknowledging is HTTP.
+- A message leaves as an event: the host's notice hook wakes the room's follower, which reads the
+  instance's event index (`messagebox/in/<key hex>/<box hex>`) from its own marker (the room's latest
+  event when it was joined) and pushes `sendMessage-<key>-<box> {sender, messageId, body}`. `messageId` is
+  the id `listMessages` gives; `body` is a text body as sent, anything else its DAG-JSON text.
+- Limits are go-messagebox-server's defaults (the TS server's "standard" profile: 1,000 connections, 25
+  per identity, 128 rooms per connection, 600 control and 300 send events a minute, 25 sockets per push,
+  30 s to authenticate) and are PER INSTANCE: `livesocket.Registry` knows no instance, so there is one
+  Registry per instance.
+
+```
+zig build dist
+(cd server && CGO_ENABLED=0 go build -o ~/bin/skein-messagebox ./cmd/skein-messagebox)
+skein-messagebox run -home ~/.skein-mb &              # the stock `skein run` flags
+skein create -home ~/.skein-mb accounts "$PWD/image"  # the STOCK binary, against this home's admin socket
+```
+
+The stock clients need HTTPS for the socket (cleartext only at exactly `localhost`, `127.0.0.1`, `[::1]`)
+and shake hands over HTTP at the ORIGIN's `/.well-known/auth`, so an instance is served at its own host
+name over TLS (a TLS proxy in front of the binary). `server/go.mod` takes gohost from the sibling worktree
+`../../wt-skein-next/gohost` (skein `next` is not published).
+
+Tests (in `server/`): `go test ./...`; `TestBinaryLive` runs the built binary with the stock clients
+(`SKEIN_NODE_MODULES`; `SKEIN_1SAT_SDK_DIR` adds 1sat-sdk's relay and its own client install).
