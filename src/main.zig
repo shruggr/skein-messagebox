@@ -1,57 +1,39 @@
-//! messagebox: the hosted BRC-33 messagebox, a skein app. One skein keeps the
-//! mailboxes of every key it hosts — a mailbox per key, boxes inside it — on
-//! skein's request pattern (shruggr/skein docs/VM.md "The door", "Requests";
-//! docs/APPS.md §2): a request passes its route's filters before anything is
-//! recorded; what passes is the entry, and the front door calls the route's
-//! handler in-VM as the request's step; a read route's filter answers and
-//! nothing is logged.
+//! messagebox: the hosted BRC-33 / BRC-231 messagebox, a skein app (skein next, event-first). One
+//! instance keeps a messagebox for every key it hosts. Its storage is facts and nothing else: a
+//! message is a fact, an acknowledgment is another fact, a box's list is what the facts say. No head.
 //!
-//! Routes (installed under /messagebox/; every request signed on a BRC-104
-//! session — kernel.brc104, the session's key the principal):
+//! The rows (etc/app.json; every request signed, the kernel checks the signature, `caller` the key):
 //!
-//!   POST /messagebox/sendMessage         kernel.brc104, hosted → send
-//!   POST /messagebox/acknowledgeMessage  kernel.brc104 → acknowledge
-//!   POST /messagebox/listMessages        kernel.brc104, list   (a read route: no handler)
+//!   POST /messagebox/sendMessage         request, role user, check messagebox.hosted → step send
+//!   POST /messagebox/acknowledgeMessage  request, role user → step acknowledge
+//!   POST /messagebox/listMessages        read, role user → list
 //!
-//! Called (the front door's in-VM call, a handler gets {caller, body,
-//! contentType, session, …}; a filter, the kernel's call, gets the same
-//! fields and answers {pass} | {answer}):
-//!   send          (handler) a message for a hosted key: the `mail` record
-//!                 {kind: "mail", op: "put", sender (the session's identity),
-//!                 recipient, box, body: <cid>, json?, session: {payload,
-//!                 signature, nonce, yourNonce}} — or, for a BRC-231 message
-//!                 that carries `nonce` (and `subject?`), another instance's
-//!                 emit delivered on its own session, kept as the record it
-//!                 emitted ({…, subject?, nonce}, no session) — stored with its
-//!                 body and added to {recipient, box}'s list, in this step. A
-//!                 message carrying a `signature` is refused (the session is the
-//!                 proof).
-//!   acknowledge   (handler) the ids removed from the lists whose recipient is
-//!                 the caller, in this step; the records stay in the store
-//!   list          (filter) the caller's box: {answer: …}, nothing logged
-//!                 (CBOR: each with `message`, its mail record as kept)
-//!   hosted        (filter, before send) the recipient is a key in the
-//!                 configured index → pass; else an answer 403
-//!                 ERR_ACCOUNT_REQUIRED (this skein's own key too: its own mail
-//!                 arrives at its own /sendMessage); a body send would refuse is
-//!                 answered here with send's refusal — nothing is logged for a
-//!                 refused send
+//! The facts (`<box hex>` = the box's UTF-8 bytes in lower-case hex, so any box text makes one
+//! segment of a name):
 //!
-//! Configuration: `config.messagebox.index` — the head whose record's `keys`
-//! map (`{<key, hex>: <anything>}`) lists the keys hosted here (`onboard/index`
-//! in a host skein: skein-onboard writes it at each registration).
+//!   messagebox/in/<recipient hex>/<box hex>   one per accepted send: {recipient, box, sender, body:
+//!                                             <CID of the body's dag-cbor block>, json?, nonce?,
+//!                                             subject?, at, request: <CID of the signed request>};
+//!                                             its CID is the message id
+//!   messagebox/ack/<recipient hex>/<box hex>  one per box an acknowledgment acknowledged something
+//!                                             in: {recipient, box, floor, above, acked, at, request}
 //!
-//! State: the head `messagebox/mailbox` names {kind: "mailbox", lists:
-//! [{recipient, box, list: <cid>}]} (sorted), each {kind: "mail-list",
-//! recipient, box, acked: <count>, messages: [{id: <mail cid>, at}]} — the
-//! messages not yet acknowledged, in arrival order. The answers (JSON, or
-//! BRC-231 dag-cbor for an application/cbor request) are the BRC-33 shapes
-//! skein's stock messagebox answered.
+//! `floor` is the place ({s, i, thread}, as the kernel's `events` answers one) of the NEWEST message
+//! such that it and every message before it in the box are acknowledged, null when there is none;
+//! `above` the acknowledged ids after the floor; `acked` the ids that acknowledgment acknowledged. A
+//! box's list is exactly `events {name: <in name>, after: floor}` less `above`, with the floor and
+//! `above` of the box's latest ack fact: one backward step and the unacknowledged backlog.
+//!
+//! Who runs what (the input's `kind`): `send` and `acknowledge` are steps (the request's thread,
+//! `args` the request's fields); `hosted` is a check (a call, `check: true`); `list` is a read row's
+//! handler (a call, `read: true`). The answers are BRC-33's (JSON) or BRC-231's (dag-cbor, for an
+//! `application/cbor` request).
 const std = @import("std");
 const cbor = @import("cbor");
 const cid = cbor.cidm;
 const sk = @import("sk");
 const app = @import("app");
+const check = @import("check");
 const dagjson = @import("dagjson");
 
 const Value = cbor.Value;
@@ -59,9 +41,7 @@ const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
 pub const NAME = "messagebox";
-/// The app's state: every hosted key's lists.
-pub const MAILBOX = "messagebox/mailbox";
-/// The index a host skein's registration app keeps (`config.messagebox.index`'s default in etc/app.json).
+/// The index a host's registration app keeps (`config.messagebox.index`'s default in etc/app.json).
 pub const DEFAULT_INDEX = "onboard/index";
 
 pub fn main() u8 {
@@ -70,15 +50,64 @@ pub fn main() u8 {
 
 fn run(a: Allocator) !void {
     const in = try sk.input(a);
-    if (!eql(u8, Value.str(in.get("kind")) orelse "", "call")) return sk.report("the messagebox app is called (its handlers and its filters)");
-    const func = Value.str(in.get("fn")) orelse "";
-    const arg = cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch return sk.report("the argument is not dag-cbor");
-    if (eql(u8, func, "send")) return sk.answer(a, try (try send(a, in, arg)).value(a));
-    if (eql(u8, func, "acknowledge")) return sk.answer(a, try (try acknowledge(a, arg)).value(a));
-    // The filters: each answers, or (hosted) passes the request on.
-    if (eql(u8, func, "list")) return sk.answer(a, try filterAnswer(a, try (try list(a, arg)).value(a)));
-    if (eql(u8, func, "hosted")) return sk.answer(a, try hosted(a, in, arg));
-    return sk.report("the messagebox app answers the fns send, acknowledge (its handlers) and list, hosted (its filters)");
+    const f = route(in) orelse return sk.report("the messagebox app runs send and acknowledge as request steps, hosted as a check, list as a read row's handler");
+    switch (f) {
+        .send => return sk.answer(a, try (try send(a, in, in.get("args").?)).value(a)),
+        .acknowledge => return sk.answer(a, try (try acknowledge(a, in, in.get("args").?)).value(a)),
+        .hosted => return sk.answer(a, try hosted(a, in, try callArg(a, in))),
+        .list => return sk.answer(a, try (try list(a, try callArg(a, in))).value(a)),
+    }
+}
+
+/// A call's argument (dag-cbor bytes in the input's `arg`).
+fn callArg(a: Allocator, in: Value) !Value {
+    return cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch sk.report("the argument is not dag-cbor");
+}
+
+pub const Fn = enum { send, acknowledge, hosted, list };
+
+/// Which function an input is, and only the way the kernel runs it: a step of a request row (send,
+/// acknowledge), a check (hosted), a read row's handler (list). Null: anything else.
+pub fn route(in: Value) ?Fn {
+    const kind = Value.str(in.get("kind")) orelse return null;
+    if (eql(u8, kind, "step")) {
+        const args = in.get("args") orelse return null;
+        const f = Value.str(args.get("fn")) orelse return null;
+        if (eql(u8, f, "send")) return .send;
+        if (eql(u8, f, "acknowledge")) return .acknowledge;
+        return null;
+    }
+    if (eql(u8, kind, "call")) {
+        const f = Value.str(in.get("fn")) orelse return null;
+        if (check.isCheck(in) and eql(u8, f, "hosted")) return .hosted;
+        if (flag(in, "read") and eql(u8, f, "list")) return .list;
+    }
+    return null;
+}
+
+fn flag(v: Value, key: []const u8) bool {
+    const x = v.get(key) orelse return false;
+    return x == .bool and x.bool;
+}
+
+// ---------------------------------------------------------------- names
+
+/// A box's name segment: the lower-case hex of its UTF-8 bytes.
+pub fn boxSegment(a: Allocator, box: []const u8) ![]u8 {
+    return sk.hex(a, box);
+}
+
+/// `messagebox/<kind>/<key hex>/<segment>`.
+pub fn factName(a: Allocator, kind: []const u8, key: []const u8, segment: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}", .{ NAME, kind, try sk.hex(a, key), segment });
+}
+
+pub fn inName(a: Allocator, key: []const u8, box: []const u8) ![]u8 {
+    return factName(a, "in", key, try boxSegment(a, box));
+}
+
+pub fn ackName(a: Allocator, key: []const u8, box: []const u8) ![]u8 {
+    return factName(a, "ack", key, try boxSegment(a, box));
 }
 
 // ---------------------------------------------------------------- configuration
@@ -91,13 +120,18 @@ pub fn indexHead(manifest: Value) []const u8 {
     return if (h.len == 0) DEFAULT_INDEX else h;
 }
 
-/// Whether `key` (33 bytes) is hosted by the index record (its `keys` map, by hex), and not this skein's own.
+/// Whether `key` (33 bytes) is hosted by the index record (its `keys` map, by hex), and not this instance's own.
 pub fn isHosted(a: Allocator, index: ?Value, key: []const u8, self: []const u8) !bool {
     if (eql(u8, key, self)) return false;
     const idx = index orelse return false;
     const keys: Value = idx.get("keys") orelse return false;
     if (keys != .map) return false;
     return keys.get(try sk.hex(a, key)) != null;
+}
+
+fn selfKey(in: Value) []const u8 {
+    const s = in.get("self") orelse return "";
+    return Value.bytesOf(s.get("identity")) orelse "";
 }
 
 // ---------------------------------------------------------------- answers (JSON or BRC-231 dag-cbor, as asked)
@@ -116,6 +150,18 @@ pub const Resp = struct {
     }
 };
 
+/// A refusal: as a check's reject, or as an answer in the request's encoding.
+pub const Refusal = struct {
+    status: u16,
+    cbor: bool,
+    code: []const u8,
+    description: []const u8,
+
+    pub fn resp(r: Refusal, a: Allocator) !Resp {
+        return failure(a, r.cbor, r.status, r.code, r.description);
+    }
+};
+
 fn failure(a: Allocator, is_cbor: bool, status: u64, code: []const u8, description: []const u8) !Resp {
     var m = cbor.MapBuilder.init(a);
     try m.put("status", cbor.string("error"));
@@ -124,25 +170,30 @@ fn failure(a: Allocator, is_cbor: bool, status: u64, code: []const u8, descripti
     return .{ .status = status, .cbor = is_cbor, .body = m.value() };
 }
 
-/// A read route's answer as its filter gives it (docs/APPS.md §2 "Filters"): `{answer: {status, type, body}}`.
-pub fn filterAnswer(a: Allocator, response: Value) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("answer", response);
-    return m.value();
+fn success(a: Allocator, is_cbor: bool) !Resp {
+    var ok = cbor.MapBuilder.init(a);
+    try ok.put("status", cbor.string("success"));
+    return .{ .status = 200, .cbor = is_cbor, .body = ok.value() };
 }
 
-/// A filter's pass, the request as it is.
-fn passOn(a: Allocator) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("pass", .{ .map = &.{} });
-    return m.value();
+// ---------------------------------------------------------------- the request
+
+/// The media type of the request's `content-type` header (headers lower-cased by the host), parameters dropped.
+pub fn contentType(x: Value) []const u8 {
+    const hs = x.get("headers") orelse return "";
+    if (hs != .map) return "";
+    for (hs.map) |e| if (std.ascii.eqlIgnoreCase(e.key, "content-type")) {
+        const ct = Value.str(e.value) orelse return "";
+        return std.mem.trim(u8, ct[0 .. std.mem.indexOfScalar(u8, ct, ';') orelse ct.len], " ");
+    };
+    return "";
 }
 
-/// The request body: dag-cbor for application/cbor (BRC-231), else JSON (kept as JSON values: strings stay strings).
-fn requestBody(a: Allocator, arg: Value) !struct { cbor: bool, v: ?Value } {
-    const ct = Value.str(arg.get("contentType")) orelse "";
-    const raw = Value.bytesOf(arg.get("body")) orelse "";
-    if (std.ascii.eqlIgnoreCase(ct, "application/cbor")) return .{ .cbor = true, .v = cbor.decode(a, raw) catch null };
+/// The request body (`x` a step's args, a check's or a read's arg: each has `headers` and `body`):
+/// dag-cbor for application/cbor (BRC-231), else JSON (kept as JSON values: strings stay strings).
+pub fn requestBody(a: Allocator, x: Value) !struct { cbor: bool, v: ?Value } {
+    const raw = Value.bytesOf(x.get("body")) orelse "";
+    if (std.ascii.eqlIgnoreCase(contentType(x), "application/cbor")) return .{ .cbor = true, .v = cbor.decode(a, raw) catch null };
     if (raw.len == 0) return .{ .cbor = false, .v = .{ .map = &.{} } };
     const j = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return .{ .cbor = false, .v = null };
     return .{ .cbor = false, .v = try plainJson(a, j) };
@@ -182,84 +233,85 @@ fn keyOf(a: Allocator, v: ?Value) ?[]const u8 {
     return null;
 }
 
-fn selfKey(in: Value) []const u8 {
-    const s = in.get("self") orelse return "";
-    return Value.bytesOf(s.get("identity")) orelse "";
-}
-
-/// The time of the request's step (an in-VM call from a step carries `step.at`), else the call's `now`.
-fn atOf(in: Value) i128 {
-    if (in.get("step")) |s| if (Value.intOf(s.get("at"))) |t| return t;
-    return Value.intOf(in.get("now")) orelse 0;
-}
-
 // ---------------------------------------------------------------- a message, read from the request
 
-/// A sendMessage request read: the mail record, its id and its body's block — or the refusal.
-pub const Message = struct { cbor: bool, rec: Value, id: []const u8, body: cbor.Block, recipient: []const u8, box: []const u8 };
+/// A sendMessage request read: what the `in` fact keeps, and the body's block.
+pub const Message = struct {
+    cbor: bool,
+    recipient: []const u8,
+    box: []const u8,
+    sender: []const u8,
+    body: cbor.Block,
+    /// The message came as JSON (BRC-33).
+    json: bool,
+    /// A BRC-231 message's `nonce` and `subject`, kept as today.
+    nonce: ?Value = null,
+    subject: ?[]const u8 = null,
+};
 
-/// The request's message as send keeps it, or the answer refusing it (send's, and hosted's for the same request).
-pub const Read = union(enum) { ok: Message, refused: Resp };
+/// The request's message, or the refusal (the check's and the step's, for the same request).
+pub const Read = union(enum) { ok: Message, refused: Refusal };
 
-pub fn readMessage(a: Allocator, arg: Value) !Read {
-    const rb = try requestBody(a, arg);
+pub fn readMessage(a: Allocator, x: Value) !Read {
+    const rb = try requestBody(a, x);
     const R = struct {
-        fn no(al: Allocator, c: bool, status: u64, code: []const u8, d: []const u8) !Read {
-            return .{ .refused = try failure(al, c, status, code, d) };
+        fn no(c: bool, status: u16, code: []const u8, d: []const u8) Read {
+            return .{ .refused = .{ .status = status, .cbor = c, .code = code, .description = d } };
         }
     };
-    const body = rb.v orelse return R.no(a, rb.cbor, 400, "ERR_BAD_BODY", "The body is not dag-cbor or JSON.");
-    const m = body.get("message") orelse return R.no(a, rb.cbor, 400, "ERR_MESSAGE_REQUIRED", "Please provide a valid message to send!");
+    const body = rb.v orelse return R.no(rb.cbor, 400, "ERR_BAD_BODY", "The body is not dag-cbor or JSON.");
+    const m = body.get("message") orelse return R.no(rb.cbor, 400, "ERR_MESSAGE_REQUIRED", "Please provide a valid message to send!");
     const box = std.mem.trim(u8, Value.str(m.get("messageBox")) orelse "", " ");
-    if (box.len == 0 or box[0] == ':') return R.no(a, rb.cbor, 400, "ERR_INVALID_MESSAGEBOX", "Invalid message box.");
-    const recipient = keyOf(a, m.get("recipient")) orelse return R.no(a, rb.cbor, 400, "ERR_INVALID_RECIPIENT_KEY", "Invalid recipient key.");
-    const sender = Value.bytesOf(arg.get("caller")) orelse return R.no(a, rb.cbor, 401, "ERR_AUTH_REQUIRED", "sendMessage needs an authenticated sender");
+    if (box.len == 0 or box[0] == ':') return R.no(rb.cbor, 400, "ERR_INVALID_MESSAGEBOX", "Invalid message box.");
+    const recipient = keyOf(a, m.get("recipient")) orelse return R.no(rb.cbor, 400, "ERR_INVALID_RECIPIENT_KEY", "Invalid recipient key.");
+    const sender = Value.bytesOf(x.get("caller")) orelse return R.no(rb.cbor, 401, "ERR_AUTH_REQUIRED", "sendMessage needs an authenticated sender");
 
     // The body as dag-cbor: the bytes of a BRC-231 request (canonical), or a JSON body read as DAG-JSON.
-    const mb = m.get("body") orelse return R.no(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_BODY", "Invalid message body.");
-    var json = false;
+    const mb = m.get("body") orelse return R.no(rb.cbor, 400, "ERR_INVALID_MESSAGE_BODY", "Invalid message body.");
     const value: Value = if (rb.cbor) blk: {
-        const b = Value.bytesOf(mb) orelse return R.no(a, true, 400, "ERR_INVALID_MESSAGE_BODY", "A BRC-231 body is dag-cbor bytes.");
-        const v = cbor.decode(a, b) catch return R.no(a, true, 400, "ERR_INVALID_MESSAGE_BODY", "The body is not dag-cbor.");
+        const b = Value.bytesOf(mb) orelse return R.no(true, 400, "ERR_INVALID_MESSAGE_BODY", "A BRC-231 body is dag-cbor bytes.");
+        const v = cbor.decode(a, b) catch return R.no(true, 400, "ERR_INVALID_MESSAGE_BODY", "The body is not dag-cbor.");
         const blk2 = try cbor.block(a, v);
-        if (!eql(u8, blk2.bytes, b)) return R.no(a, true, 400, "ERR_INVALID_MESSAGE_BODY", "The body is not canonical dag-cbor.");
+        if (!eql(u8, blk2.bytes, b)) return R.no(true, 400, "ERR_INVALID_MESSAGE_BODY", "The body is not canonical dag-cbor.");
         break :blk v;
     } else blk: {
-        json = true;
         if (Value.str(mb)) |text| {
-            if (text.len == 0) return R.no(a, false, 400, "ERR_INVALID_MESSAGE_BODY", "Invalid message body.");
+            if (text.len == 0) return R.no(false, 400, "ERR_INVALID_MESSAGE_BODY", "Invalid message body.");
             break :blk dagjson.decode(a, text) catch Value{ .string = text };
         }
         // A JSON value sent as it is: read as DAG-JSON through its text.
         break :blk dagjson.decode(a, try dagjson.encode(a, mb)) catch mb;
     };
-    const blk = try cbor.block(a, value);
-
-    var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", cbor.string("mail"));
-    try rec.put("op", cbor.string("put"));
-    try rec.put("sender", .{ .bytes = sender });
-    try rec.put("recipient", .{ .bytes = recipient });
-    try rec.put("box", cbor.string(box));
-    try rec.put("body", cbor.cidv(blk.cid));
-    if (m.get("signature")) |x| if (x != .null) return R.no(a, rb.cbor, 400, "ERR_SIGNED_MESSAGE", "A message carries no signature: the session proves who sends it.");
+    if (m.get("signature")) |s| if (s != .null) return R.no(rb.cbor, 400, "ERR_SIGNED_MESSAGE", "A message carries no signature: the request's signature proves who sends it.");
+    var msg = Message{ .cbor = rb.cbor, .recipient = recipient, .box = box, .sender = sender, .body = try cbor.block(a, value), .json = !rb.cbor };
     if (rb.cbor and Value.bytesOf(m.get("nonce")) != null) {
-        // Another instance's emit, delivered on its own session — kept as the record it emitted
-        // ({…, subject?, nonce}: the emit's own nonce, no session), so both sides know the message
-        // by one CID. The session proves who sent it (`sender` is the caller).
-        if (m.get("subject")) |s| if (s != .null) try rec.put("subject", cbor.cidv(Value.cidOf(s) orelse return R.no(a, true, 400, "ERR_INVALID_SUBJECT", "The subject is not a CID.")));
-        try rec.put("nonce", m.get("nonce"));
-    } else {
-        if (json) try rec.put("json", .{ .bool = true });
-        try rec.put("session", arg.get("session"));
+        msg.nonce = m.get("nonce");
+        if (m.get("subject")) |s| if (s != .null) {
+            msg.subject = Value.cidOf(s) orelse return R.no(true, 400, "ERR_INVALID_SUBJECT", "The subject is not a CID.");
+        };
     }
-    const r = rec.value();
-    return .{ .ok = .{ .cbor = rb.cbor, .rec = r, .id = try cbor.cidOfValue(a, r), .body = blk, .recipient = recipient, .box = box } };
+    return .{ .ok = msg };
 }
 
-/// send's answer for a kept message: BRC-33's (JSON) or BRC-231's (dag-cbor).
-pub fn sentAnswer(a: Allocator, msg: Message, arg: Value) !Resp {
-    const id_text = try cid.format(a, msg.id);
+/// The `in` fact a send emits (the kernel adds `kind` and `app`): its record's CID is the message id.
+pub fn inEmit(a: Allocator, msg: Message, at: i128, request: ?[]const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", cbor.string(try inName(a, msg.recipient, msg.box)));
+    try m.put("recipient", .{ .bytes = msg.recipient });
+    try m.put("box", cbor.string(msg.box));
+    try m.put("sender", .{ .bytes = msg.sender });
+    try m.put("body", cbor.cidv(msg.body.cid));
+    if (msg.json) try m.put("json", .{ .bool = true });
+    try m.put("nonce", msg.nonce);
+    try m.put("subject", cbor.optCid(msg.subject));
+    try m.put("at", cbor.int(at));
+    try m.put("request", cbor.optCid(request));
+    return m.value();
+}
+
+/// send's answer for a kept message (`id` the `in` fact's CID): BRC-33's (JSON) or BRC-231's (dag-cbor).
+pub fn sentAnswer(a: Allocator, msg: Message, id: []const u8, x: Value) !Resp {
+    const id_text = try cid.format(a, id);
     var ok = cbor.MapBuilder.init(a);
     try ok.put("status", cbor.string("success"));
     if (msg.cbor) {
@@ -267,7 +319,7 @@ pub fn sentAnswer(a: Allocator, msg: Message, arg: Value) !Resp {
     } else {
         try ok.put("message", cbor.string("Your message has been sent to 1 recipient(s)."));
         // The stock client checks its own messageId comes back; `id` is the message's id here.
-        const rb = try requestBody(a, arg);
+        const rb = try requestBody(a, x);
         const m: Value = if (rb.v) |v| v.get("message") orelse .null else .null;
         var one = cbor.MapBuilder.init(a);
         try one.put("recipient", cbor.string(try sk.hex(a, msg.recipient)));
@@ -280,81 +332,199 @@ pub fn sentAnswer(a: Allocator, msg: Message, arg: Value) !Resp {
     return .{ .status = 200, .cbor = msg.cbor, .body = ok.value() };
 }
 
-// ---------------------------------------------------------------- hosted (a filter)
+// ---------------------------------------------------------------- hosted (the check)
 
 fn hosted(a: Allocator, in: Value, arg: Value) !Value {
     const msg = switch (try readMessage(a, arg)) {
         .ok => |m| m,
-        .refused => |r| return filterAnswer(a, try r.value(a)),
+        .refused => |r| return check.reject(a, r.status, r.code, r.description),
     };
     const idx_head = indexHead(try app.manifestOf(a, NAME));
     const index: ?Value = if (try sk.head(a, idx_head)) |c| try sk.get(a, c) else null;
     if (!try isHosted(a, index, msg.recipient, selfKey(in)))
-        return filterAnswer(a, try (try failure(a, msg.cbor, 403, "ERR_ACCOUNT_REQUIRED", "No mailbox for that recipient here.")).value(a));
-    return passOn(a);
+        return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", "No mailbox for that recipient here.");
+    return check.pass(a, .{});
 }
 
-// ---------------------------------------------------------------- send (a handler: the request's step)
+// ---------------------------------------------------------------- send (a step)
 
-fn send(a: Allocator, in: Value, arg: Value) !Resp {
-    const msg = switch (try readMessage(a, arg)) {
+fn atOf(in: Value) i128 {
+    return Value.intOf(in.get("at")) orelse 0;
+}
+
+fn send(a: Allocator, in: Value, args: Value) !Resp {
+    const msg = switch (try readMessage(a, args)) {
         .ok => |m| m,
-        .refused => |r| return r,
+        .refused => |r| return r.resp(a),
     };
-    // The record and its body stored, and the message added to its recipient's box — in this step.
+    // The body's block and the one fact: the message is the fact.
     try sk.putBlock(msg.body.cid, msg.body.bytes);
-    _ = try sk.put(a, msg.rec);
-    const ls = try lists(a);
-    if (try filed(a, ls, msg.recipient, msg.box, msg.id, atOf(in))) |next| try saveRoot(a, next);
-    return sentAnswer(a, msg, arg);
+    const id = try sk.emitEvent(a, try inEmit(a, msg, atOf(in), Value.cidOf(args.get("request"))));
+    return sentAnswer(a, msg, id, args);
 }
 
-// ---------------------------------------------------------------- the mailbox
+// ---------------------------------------------------------------- the event index
 
-pub const List = struct { recipient: []const u8, box: []const u8, cid: []const u8 };
+/// One fact of a box, as the index answers it: its place ({s, i, thread}), its CID, its record.
+pub const Placed = struct { place: Value, cid: []const u8, record: Value };
 
-fn lists(a: Allocator) ![]List {
-    const root = (try sk.head(a, MAILBOX)) orelse return &.{};
-    return listsOf(a, try sk.get(a, root));
+/// The box's state as its latest ack fact gives it: the floor (a place, or null) and `above`.
+pub const BoxState = struct { floor: Value = .null, above: []const []const u8 = &.{} };
+
+/// The state an ack fact record carries.
+pub fn stateOf(a: Allocator, rec: ?Value) !BoxState {
+    const r = rec orelse return .{};
+    var above: std.ArrayList([]const u8) = .empty;
+    if (r.get("above")) |xs| if (xs == .array) for (xs.array) |x| if (Value.cidOf(x)) |c| try above.append(a, c);
+    return .{ .floor = r.get("floor") orelse .null, .above = above.items };
 }
 
-pub fn listsOf(a: Allocator, r: Value) ![]List {
-    var out: std.ArrayList(List) = .empty;
-    if (r.get("lists")) |ls| if (ls == .array) for (ls.array) |x| try out.append(a, .{
-        .recipient = Value.bytesOf(x.get("recipient")) orelse continue,
-        .box = Value.str(x.get("box")) orelse continue,
-        .cid = Value.cidOf(x.get("list")) orelse continue,
+/// The latest ack fact of a box (one backward step in the index), as its state.
+fn latestState(a: Allocator, name: []const u8) !BoxState {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(name));
+    try q.put("latest", .{ .bool = true });
+    const rows = try sk.events(a, q.value());
+    if (rows != .array or rows.array.len == 0) return .{};
+    return stateOf(a, rows.array[rows.array.len - 1].get("record"));
+}
+
+/// The box's `in` facts after `floor` (all of them when it is null), oldest first.
+fn inRows(a: Allocator, name: []const u8, floor: Value) ![]Placed {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(name));
+    if (floor != .null) try q.put("after", floor);
+    return placedOf(a, try sk.events(a, q.value()));
+}
+
+/// The rows of an `events` answer.
+pub fn placedOf(a: Allocator, rows: Value) ![]Placed {
+    var out: std.ArrayList(Placed) = .empty;
+    if (rows == .array) for (rows.array) |r| try out.append(a, .{
+        .place = r.get("place") orelse continue,
+        .cid = Value.cidOf(r.get("cid")) orelse continue,
+        .record = r.get("record") orelse .null,
     });
     return out.items;
 }
 
-/// The lists with message `id` added to {recipient, box}'s (a new list record put), or null: it is there already.
-fn filed(a: Allocator, ls_in: []const List, recipient: []const u8, box: []const u8, id: []const u8, at: i128) !?[]List {
-    var ls = std.ArrayList(List).fromOwnedSlice(try a.dupe(List, ls_in));
-    var idx: ?usize = null;
-    for (ls.items, 0..) |l, i| if (eql(u8, l.recipient, recipient) and eql(u8, l.box, box)) {
-        idx = i;
+/// An acknowledgment's effect on one box. `rows`: the box's `in` facts after the previous floor,
+/// oldest first; `above0`: the previous ack's `above`; `wanted`: the ids the request names. `acked`:
+/// the ids newly acknowledged (empty: nothing to emit); `floor`: the place of the newest message such
+/// that it and every message before it are acknowledged (the previous floor when none moves it);
+/// `above`: the acknowledged ids after the floor, in place order.
+pub const AckState = struct { floor: Value, above: []const []const u8, acked: []const []const u8 };
+
+pub fn ackState(a: Allocator, floor0: Value, rows: []const Placed, above0: []const []const u8, wanted: []const []const u8) !AckState {
+    var want = std.StringHashMap(void).init(a);
+    for (wanted) |w| try want.put(w, {});
+    var done = std.StringHashMap(void).init(a);
+    for (above0) |c| try done.put(c, {});
+    var acked: std.ArrayList([]const u8) = .empty;
+    for (rows) |r| if (want.contains(r.cid) and !done.contains(r.cid)) {
+        try done.put(r.cid, {});
+        try acked.append(a, r.cid);
     };
-    var messages: std.ArrayList(Value) = .empty;
-    var acked: i128 = 0;
-    if (idx) |i| {
-        const l = try sk.get(a, ls.items[i].cid);
-        acked = Value.intOf(l.get("acked")) orelse 0;
-        if (l.get("messages")) |ms| if (ms == .array) for (ms.array) |x| {
-            if (eql(u8, Value.cidOf(x.get("id")) orelse "", id)) return null; // already kept
-            try messages.append(a, x);
-        };
-    }
-    var m = cbor.MapBuilder.init(a);
-    try m.put("id", cbor.cidv(id));
-    try m.put("at", cbor.int(at));
-    try messages.append(a, m.value());
-    const c = try saveList(a, recipient, box, acked, messages.items);
-    if (idx) |i| ls.items[i].cid = c else try ls.append(a, .{ .recipient = recipient, .box = box, .cid = c });
-    return ls.items;
+    var floor = floor0;
+    var i: usize = 0;
+    while (i < rows.len and done.contains(rows[i].cid)) : (i += 1) floor = rows[i].place;
+    var above: std.ArrayList([]const u8) = .empty;
+    for (rows[i..]) |r| if (done.contains(r.cid)) try above.append(a, r.cid);
+    return .{ .floor = floor, .above = above.items, .acked = acked.items };
 }
 
-// ---------------------------------------------------------------- list (a filter: a read, nothing logged)
+/// A box's list: its `in` facts after the floor less `above`, oldest first.
+pub fn backlog(a: Allocator, rows: []const Placed, above: []const []const u8) ![]Placed {
+    var skip = std.StringHashMap(void).init(a);
+    for (above) |c| try skip.put(c, {});
+    var out: std.ArrayList(Placed) = .empty;
+    for (rows) |r| if (!skip.contains(r.cid)) try out.append(a, r);
+    return out.items;
+}
+
+fn cidList(a: Allocator, cs: []const []const u8) !Value {
+    const xs = try a.alloc(Value, cs.len);
+    for (cs, xs) |c, *x| x.* = cbor.cidv(c);
+    return .{ .array = xs };
+}
+
+/// The `ack` fact an acknowledgment emits for one box (the kernel adds `kind` and `app`).
+pub fn ackEmit(a: Allocator, key: []const u8, box: []const u8, st: AckState, at: i128, request: ?[]const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", cbor.string(try ackName(a, key, box)));
+    try m.put("recipient", .{ .bytes = key });
+    try m.put("box", cbor.string(box));
+    try m.put("floor", st.floor);
+    try m.put("above", try cidList(a, st.above));
+    try m.put("acked", try cidList(a, st.acked));
+    try m.put("at", cbor.int(at));
+    try m.put("request", cbor.optCid(request));
+    return m.value();
+}
+
+/// The box of an `in` fact record of `key`'s (its name `messagebox/in/<key hex>/<segment>`, written by
+/// this app), or null. Whether it is one of the box's facts is the index's to say (acknowledge reads it).
+pub fn inBoxOf(a: Allocator, rec: Value, key: []const u8) !?[]const u8 {
+    if (!eql(u8, Value.str(rec.get("kind")) orelse "", "event")) return null;
+    if (!eql(u8, Value.str(rec.get("app")) orelse "", NAME)) return null;
+    const name = Value.str(rec.get("event")) orelse return null;
+    const prefix = try std.fmt.allocPrint(a, "{s}/in/{s}/", .{ NAME, try sk.hex(a, key) });
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    const box = Value.str(rec.get("box")) orelse return null;
+    if (box.len == 0 or !eql(u8, name[prefix.len..], try boxSegment(a, box))) return null;
+    return box;
+}
+
+// ---------------------------------------------------------------- acknowledge (a step)
+
+fn acknowledge(a: Allocator, in: Value, args: Value) !Resp {
+    const rb = try requestBody(a, args);
+    const body = rb.v orelse return failure(a, rb.cbor, 400, "ERR_BAD_BODY", "The body is not dag-cbor or JSON.");
+    const caller = Value.bytesOf(args.get("caller")) orelse return failure(a, rb.cbor, 401, "ERR_AUTH_REQUIRED", "acknowledgeMessage needs an authenticated caller");
+    const bad = "Message IDs must be formatted as an array of strings!";
+    const ids = body.get("messageIds") orelse return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", bad);
+    if (ids != .array or ids.array.len == 0) return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", bad);
+
+    // Each id looked up: those that are `in` facts of the caller's, grouped by box.
+    const Group = struct { box: []const u8, ids: std.ArrayList([]const u8) };
+    var groups: std.ArrayList(Group) = .empty;
+    var seen = std.StringHashMap(void).init(a);
+    for (ids.array) |x| {
+        const s = Value.str(x) orelse return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", bad);
+        const c = cid.parse(a, s) catch continue;
+        if ((try seen.getOrPut(c)).found_existing) continue;
+        const rec = (try sk.getOpt(a, c)) orelse continue;
+        const box = (try inBoxOf(a, rec, caller)) orelse continue;
+        const g = for (groups.items) |*g| {
+            if (eql(u8, g.box, box)) break g;
+        } else blk: {
+            try groups.append(a, .{ .box = box, .ids = .empty });
+            break :blk &groups.items[groups.items.len - 1];
+        };
+        try g.ids.append(a, c);
+    }
+    // In the order of the boxes' name segments (hex of the text: the text's byte order).
+    std.mem.sort(Group, groups.items, {}, struct {
+        fn lt(_: void, x: Group, y: Group) bool {
+            return std.mem.order(u8, x.box, y.box) == .lt;
+        }
+    }.lt);
+
+    // Per box: the previous state, the facts after its floor, the new state; one ack fact.
+    var any = false;
+    for (groups.items) |g| {
+        const prev = try latestState(a, try ackName(a, caller, g.box));
+        const rows = try inRows(a, try inName(a, caller, g.box), prev.floor);
+        const st = try ackState(a, prev.floor, rows, prev.above, g.ids.items);
+        if (st.acked.len == 0) continue;
+        _ = try sk.emitEvent(a, try ackEmit(a, caller, g.box, st, atOf(in), Value.cidOf(args.get("request"))));
+        any = true;
+    }
+    if (!any) return failure(a, rb.cbor, 400, "ERR_INVALID_ACKNOWLEDGMENT", "Message not found!");
+    return success(a, rb.cbor);
+}
+
+// ---------------------------------------------------------------- list (a read: nothing written)
 
 fn list(a: Allocator, arg: Value) !Resp {
     const rb = try requestBody(a, arg);
@@ -363,24 +533,18 @@ fn list(a: Allocator, arg: Value) !Resp {
     // A caller lists only what is addressed to its own key.
     const caller = Value.bytesOf(arg.get("caller")) orelse return failure(a, rb.cbor, 401, "ERR_AUTH_REQUIRED", "listMessages needs an authenticated caller");
     var out: std.ArrayList(Value) = .empty;
-    for (try lists(a)) |l| {
-        if (!eql(u8, l.recipient, caller) or !eql(u8, l.box, box)) continue;
-        const ml = try sk.get(a, l.cid);
-        const ms = ml.get("messages") orelse continue;
-        if (ms != .array) continue;
-        for (ms.array) |x| {
-            const id = Value.cidOf(x.get("id")) orelse continue;
-            const rec = try sk.get(a, id);
-            const bc = Value.cidOf(rec.get("body")) orelse continue;
-            const bytes = try sk.getBytes(a, bc);
-            const sender = Value.bytesOf(rec.get("sender")) orelse continue;
-            try out.append(a, try listed(a, rb.cbor, id, rec, bytes, sender, Value.intOf(x.get("at")) orelse 0));
+    if (box.len > 0) {
+        const st = try latestState(a, try ackName(a, caller, box));
+        for (try backlog(a, try inRows(a, try inName(a, caller, box), st.floor), st.above)) |r| {
+            const bc = Value.cidOf(r.record.get("body")) orelse continue;
+            const sender = Value.bytesOf(r.record.get("sender")) orelse continue;
+            try out.append(a, try listed(a, rb.cbor, r.cid, r.record, try sk.getBytes(a, bc), sender, Value.intOf(r.record.get("at")) orelse 0));
         }
     }
-    var r = cbor.MapBuilder.init(a);
-    try r.put("status", cbor.string("success"));
-    try r.put("messages", .{ .array = out.items });
-    return .{ .status = 200, .cbor = rb.cbor, .body = r.value() };
+    var res = cbor.MapBuilder.init(a);
+    try res.put("status", cbor.string("success"));
+    try res.put("messages", .{ .array = out.items });
+    return .{ .status = 200, .cbor = rb.cbor, .body = res.value() };
 }
 
 /// One listed message, as BRC-33 (JSON) or BRC-231 (dag-cbor) has it.
@@ -390,7 +554,7 @@ pub fn listed(a: Allocator, is_cbor: bool, id: []const u8, rec: Value, bytes: []
     if (is_cbor) {
         try m.put("body", .{ .bytes = bytes });
         try m.put("sender", .{ .bytes = sender });
-        // The message itself, its record as kept (its id is that record's CID).
+        // The message itself: its `in` fact record (the id is that record's CID).
         try m.put("message", rec);
     } else {
         // {message: <the body as DAG-JSON>}, as text: the stock client unwraps `message`.
@@ -405,56 +569,6 @@ pub fn listed(a: Allocator, is_cbor: bool, id: []const u8, rec: Value, bytes: []
     return m.value();
 }
 
-// ---------------------------------------------------------------- acknowledge (a handler: the request's step)
-
-fn acknowledge(a: Allocator, arg: Value) !Resp {
-    const rb = try requestBody(a, arg);
-    const body = rb.v orelse return failure(a, rb.cbor, 400, "ERR_BAD_BODY", "The body is not dag-cbor or JSON.");
-    const caller = Value.bytesOf(arg.get("caller")) orelse return failure(a, rb.cbor, 401, "ERR_AUTH_REQUIRED", "acknowledgeMessage needs an authenticated caller");
-    const ids = body.get("messageIds") orelse return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", "Message IDs must be formatted as an array of strings!");
-    if (ids != .array or ids.array.len == 0) return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", "Message IDs must be formatted as an array of strings!");
-    var wanted: std.ArrayList([]const u8) = .empty;
-    for (ids.array) |x| {
-        const s = Value.str(x) orelse return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", "Message IDs must be formatted as an array of strings!");
-        try wanted.append(a, cid.parse(a, s) catch continue);
-    }
-    // Only ids in the caller's own lists, not yet acknowledged: removed there, in this step.
-    const ls = try a.dupe(List, try lists(a));
-    var gone: usize = 0;
-    for (ls) |*l| {
-        if (!eql(u8, l.recipient, caller)) continue;
-        const ml = try sk.get(a, l.cid);
-        const r = try without(a, ml, wanted.items);
-        if (r.removed == 0) continue;
-        gone += r.removed;
-        l.cid = try saveList(a, l.recipient, l.box, r.acked, r.kept);
-    }
-    if (gone == 0) return failure(a, rb.cbor, 400, "ERR_INVALID_ACKNOWLEDGMENT", "Message not found!");
-    try saveRoot(a, ls);
-    var ok = cbor.MapBuilder.init(a);
-    try ok.put("status", cbor.string("success"));
-    return .{ .status = 200, .cbor = rb.cbor, .body = ok.value() };
-}
-
-/// A list record with the messages `ids` names taken out: what stays, the new acknowledged count, how many went.
-pub fn without(a: Allocator, ml: Value, ids: []const []const u8) !struct { kept: []const Value, acked: i128, removed: usize } {
-    var acked = Value.intOf(ml.get("acked")) orelse 0;
-    var kept: std.ArrayList(Value) = .empty;
-    var removed: usize = 0;
-    if (ml.get("messages")) |ms| if (ms == .array) for (ms.array) |x| {
-        const id = Value.cidOf(x.get("id")) orelse "";
-        var hit = false;
-        for (ids) |i| if (eql(u8, i, id)) {
-            hit = true;
-        };
-        if (hit) {
-            acked += 1;
-            removed += 1;
-        } else try kept.append(a, x);
-    };
-    return .{ .kept = kept.items, .acked = acked, .removed = removed };
-}
-
 fn isoTime(a: Allocator, ms: i128) ![]const u8 {
     const secs: u64 = @intCast(@max(0, @divFloor(ms, 1000)));
     const es = std.time.epoch.EpochSeconds{ .secs = secs };
@@ -464,58 +578,19 @@ fn isoTime(a: Allocator, ms: i128) ![]const u8 {
     return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{ day.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(), @as(u64, @intCast(@mod(ms, 1000))) });
 }
 
-fn saveList(a: Allocator, recipient: []const u8, box: []const u8, acked: i128, messages: []const Value) ![]const u8 {
-    return sk.put(a, try listRecord(a, recipient, box, acked, messages));
-}
-
-pub fn listRecord(a: Allocator, recipient: []const u8, box: []const u8, acked: i128, messages: []const Value) !Value {
-    var l = cbor.MapBuilder.init(a);
-    try l.put("kind", cbor.string("mail-list"));
-    try l.put("recipient", .{ .bytes = recipient });
-    try l.put("box", cbor.string(box));
-    try l.put("acked", cbor.int(acked));
-    try l.put("messages", .{ .array = messages });
-    return l.value();
-}
-
-fn saveRoot(a: Allocator, ls: []List) !void {
-    try sk.advance(MAILBOX, try sk.put(a, try rootRecord(a, ls)));
-}
-
-/// The state record: the lists sorted by (recipient, box).
-pub fn rootRecord(a: Allocator, ls: []List) !Value {
-    std.mem.sort(List, ls, {}, struct {
-        fn lt(_: void, x: List, y: List) bool {
-            return switch (std.mem.order(u8, x.recipient, y.recipient)) {
-                .lt => true,
-                .gt => false,
-                .eq => std.mem.order(u8, x.box, y.box) == .lt,
-            };
-        }
-    }.lt);
-    const arr = try a.alloc(Value, ls.len);
-    for (ls, 0..) |l, i| {
-        var e = cbor.MapBuilder.init(a);
-        try e.put("recipient", .{ .bytes = l.recipient });
-        try e.put("box", cbor.string(l.box));
-        try e.put("list", cbor.cidv(l.cid));
-        arr[i] = e.value();
-    }
-    var r = cbor.MapBuilder.init(a);
-    try r.put("kind", cbor.string("mailbox"));
-    try r.put("lists", .{ .array = arr });
-    return r.value();
-}
-
 // ---------------------------------------------------------------- tests
 
+const testing = std.testing;
 const alice_hex = "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 const bob_hex = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
 const self_hex = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 
-fn testArg(a: Allocator, ct: []const u8, body: []const u8, caller: ?[]const u8) !Value {
+/// A request's fields as a step's args, a check's or a read's arg has them.
+fn testArg(a: Allocator, ct: ?[]const u8, body: []const u8, caller: ?[]const u8) !Value {
+    var hs = cbor.MapBuilder.init(a);
+    if (ct) |c| try hs.put("content-type", cbor.string(c));
     var m = cbor.MapBuilder.init(a);
-    try m.put("contentType", cbor.string(ct));
+    try m.put("headers", hs.value());
     try m.put("body", .{ .bytes = body });
     if (caller) |c| try m.put("caller", .{ .bytes = c });
     return m.value();
@@ -530,128 +605,349 @@ fn testIndex(a: Allocator, hexes: []const []const u8) !Value {
     return m.value();
 }
 
-test "hosted: a key in the index passes; any other key, and this skein's own, does not" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+fn kv(a: Allocator, entries: []const cbor.Entry) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, entries) };
+}
+
+test "names: the box as the hex of its UTF-8, one segment whatever the text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("696e626f78", try boxSegment(a, "inbox"));
+    try testing.expectEqualStrings("626f782074776f", try boxSegment(a, "box two"));
+    try testing.expectEqualStrings("612f62", try boxSegment(a, "a/b"));
+    try testing.expectEqualStrings("c3a9", try boxSegment(a, "\u{e9}"));
+    const k = sk.unhex(a, alice_hex).?;
+    try testing.expectEqualStrings("messagebox/in/" ++ alice_hex ++ "/696e626f78", try inName(a, k, "inbox"));
+    try testing.expectEqualStrings("messagebox/ack/" ++ alice_hex ++ "/626f782074776f", try ackName(a, k, "box two"));
+}
+
+test "route: each function only the way the kernel runs it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const step = struct {
+        fn of(al: Allocator, f: []const u8) !Value {
+            return kv(al, &.{ .{ .key = "kind", .value = cbor.string("step") }, .{ .key = "args", .value = try kv(al, &.{.{ .key = "fn", .value = cbor.string(f) }}) } });
+        }
+    }.of;
+    const call = struct {
+        fn of(al: Allocator, f: []const u8, mode: ?[]const u8) !Value {
+            var m = cbor.MapBuilder.init(al);
+            try m.put("kind", cbor.string("call"));
+            try m.put("fn", cbor.string(f));
+            if (mode) |x| try m.put(x, .{ .bool = true });
+            return m.value();
+        }
+    }.of;
+    try testing.expectEqual(Fn.send, route(try step(a, "send")).?);
+    try testing.expectEqual(Fn.acknowledge, route(try step(a, "acknowledge")).?);
+    try testing.expectEqual(Fn.hosted, route(try call(a, "hosted", "check")).?);
+    try testing.expectEqual(Fn.list, route(try call(a, "list", "read")).?);
+    try testing.expect(route(try step(a, "list")) == null);
+    try testing.expect(route(try step(a, "hosted")) == null);
+    try testing.expect(route(try call(a, "hosted", null)) == null);
+    try testing.expect(route(try call(a, "list", "check")) == null);
+    try testing.expect(route(try call(a, "send", "read")) == null);
+    try testing.expect(route(try kv(a, &.{.{ .key = "kind", .value = cbor.string("other") }})) == null);
+}
+
+test "requestBody: the content type from the headers, parameters and case aside" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try cbor.encode(a, try kv(a, &.{.{ .key = "messageBox", .value = cbor.string("x") }}));
+    try testing.expect((try requestBody(a, try testArg(a, "application/cbor; x=y", c, null))).cbor);
+    try testing.expect((try requestBody(a, try testArg(a, "Application/CBOR", c, null))).cbor);
+    const j = try requestBody(a, try testArg(a, null, "{\"messageBox\":\"x\"}", null));
+    try testing.expect(!j.cbor);
+    try testing.expectEqualStrings("x", Value.str(j.v.?.get("messageBox")).?);
+    try testing.expectEqual(@as(usize, 0), (try requestBody(a, try testArg(a, "application/json", "", null))).v.?.map.len);
+}
+
+test "hosted: a key in the index passes; any other key, and this instance's own, does not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const alice = sk.unhex(a, alice_hex).?;
     const bob = sk.unhex(a, bob_hex).?;
     const self = sk.unhex(a, self_hex).?;
     const idx = try testIndex(a, &.{ alice_hex, self_hex });
-    try std.testing.expect(try isHosted(a, idx, alice, self));
-    try std.testing.expect(!try isHosted(a, idx, bob, self));
-    try std.testing.expect(!try isHosted(a, idx, self, self));
-    try std.testing.expect(!try isHosted(a, null, alice, self));
-    try std.testing.expectEqualStrings("onboard/index", indexHead(try dagjson.decode(a, "{\"kind\":\"app\"}")));
-    try std.testing.expectEqualStrings("x/keys", indexHead(try dagjson.decode(a, "{\"config\":{\"messagebox\":{\"index\":\"x/keys\"}}}")));
+    try testing.expect(try isHosted(a, idx, alice, self));
+    try testing.expect(!try isHosted(a, idx, bob, self));
+    try testing.expect(!try isHosted(a, idx, self, self));
+    try testing.expect(!try isHosted(a, null, alice, self));
+    try testing.expectEqualStrings("onboard/index", indexHead(try dagjson.decode(a, "{\"kind\":\"app\"}")));
+    try testing.expectEqualStrings("x/keys", indexHead(try dagjson.decode(a, "{\"config\":{\"messagebox\":{\"index\":\"x/keys\"}}}")));
 }
 
-test "send: a JSON message read as the stock messagebox kept it; its answer has no admit" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "send: a JSON message read; its in fact; its answer echoes the client's messageId" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const bob = sk.unhex(a, bob_hex).?;
-    const body = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\"inbox\",\"body\":\"{\\\"text\\\":\\\"hi\\\"}\",\"messageId\":\"m1\"}}";
+    const body = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\" inbox \",\"body\":\"{\\\"text\\\":\\\"hi\\\"}\",\"messageId\":\"m1\"}}";
     const arg = try testArg(a, "application/json", body, bob);
     const msg = (try readMessage(a, arg)).ok;
-    try std.testing.expectEqualStrings("inbox", msg.box);
-    try std.testing.expectEqualSlices(u8, sk.unhex(a, alice_hex).?, msg.recipient);
-    try std.testing.expectEqualStrings("mail", Value.str(msg.rec.get("kind")).?);
-    try std.testing.expectEqualSlices(u8, bob, Value.bytesOf(msg.rec.get("sender")).?);
-    try std.testing.expect(msg.rec.get("json").?.bool);
-    try std.testing.expectEqualSlices(u8, msg.id, try cbor.cidOfValue(a, msg.rec));
-    const r = try (try sentAnswer(a, msg, arg)).value(a);
-    try std.testing.expect(r.get("admit") == null);
-    try std.testing.expectEqual(@as(i128, 200), Value.intOf(r.get("status")).?);
-    const j = Value.bytesOf(r.get("body")).?;
-    try std.testing.expect(std.mem.indexOf(u8, j, "\"messageId\":\"m1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, j, "Your message has been sent to 1 recipient(s).") != null);
+    try testing.expectEqualStrings("inbox", msg.box);
+    try testing.expectEqualSlices(u8, sk.unhex(a, alice_hex).?, msg.recipient);
+    try testing.expectEqualSlices(u8, bob, msg.sender);
+    try testing.expect(msg.json and !msg.cbor);
+    try testing.expectEqualStrings("hi", Value.str((try cbor.decode(a, msg.body.bytes)).get("text")).?);
+
+    const req = try cbor.cidOfValue(a, cbor.string("the request"));
+    const f = try inEmit(a, msg, 1_790_000_000_250, req);
+    try testing.expectEqualStrings("messagebox/in/" ++ alice_hex ++ "/696e626f78", Value.str(f.get("event")).?);
+    try testing.expectEqualSlices(u8, msg.recipient, Value.bytesOf(f.get("recipient")).?);
+    try testing.expectEqualStrings("inbox", Value.str(f.get("box")).?);
+    try testing.expectEqualSlices(u8, bob, Value.bytesOf(f.get("sender")).?);
+    try testing.expectEqualSlices(u8, msg.body.cid, Value.cidOf(f.get("body")).?);
+    try testing.expect(f.get("json").?.bool);
+    try testing.expectEqual(@as(i128, 1_790_000_000_250), Value.intOf(f.get("at")).?);
+    try testing.expectEqualSlices(u8, req, Value.cidOf(f.get("request")).?);
+    for ([_][]const u8{ "kind", "app", "nonce", "subject" }) |k| try testing.expect(f.get(k) == null);
+
+    const id = try cbor.cidOfValue(a, f);
+    const r = try (try sentAnswer(a, msg, id, arg)).value(a);
+    try testing.expectEqual(@as(i128, 200), Value.intOf(r.get("status")).?);
+    try testing.expectEqualStrings("application/json", Value.str(r.get("type")).?);
+    const j = try dagjson.decode(a, Value.bytesOf(r.get("body")).?);
+    try testing.expectEqualStrings("m1", Value.str(j.get("results").?.array[0].get("messageId")).?);
+    try testing.expectEqualStrings(alice_hex, Value.str(j.get("results").?.array[0].get("recipient")).?);
+    try testing.expectEqualStrings(try cid.format(a, id), Value.str(j.get("id")).?);
+    try testing.expectEqualStrings("Your message has been sent to 1 recipient(s).", Value.str(j.get("message")).?);
+    // No messageId sent: the id stands in for it.
+    const plain = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\"inbox\",\"body\":\"x\"}}";
+    const arg2 = try testArg(a, "application/json", plain, bob);
+    const j2 = try dagjson.decode(a, Value.bytesOf((try (try sentAnswer(a, (try readMessage(a, arg2)).ok, id, arg2)).value(a)).get("body")).?);
+    try testing.expectEqualStrings(try cid.format(a, id), Value.str(j2.get("results").?.array[0].get("messageId")).?);
 }
 
-test "send: refusals — a signed message, a missing sender, a bad box" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "send: refusals — a signed message, a missing sender, a bad box, a bad recipient, no message, a non-canonical CBOR body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const bob = sk.unhex(a, bob_hex).?;
+    const R = struct {
+        fn of(al: Allocator, ct: []const u8, b: []const u8, c: ?[]const u8) !Refusal {
+            return (try readMessage(al, try testArg(al, ct, b, c))).refused;
+        }
+    };
     const signed = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\"inbox\",\"body\":\"x\",\"signature\":\"00\"}}";
-    try std.testing.expectEqual(@as(u64, 400), (try readMessage(a, try testArg(a, "application/json", signed, bob))).refused.status);
+    try testing.expectEqualStrings("ERR_SIGNED_MESSAGE", (try R.of(a, "application/json", signed, bob)).code);
     const ok = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\"inbox\",\"body\":\"x\"}}";
-    try std.testing.expectEqual(@as(u64, 401), (try readMessage(a, try testArg(a, "application/json", ok, null))).refused.status);
+    try testing.expectEqual(@as(u16, 401), (try R.of(a, "application/json", ok, null)).status);
     const colon = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\":ack\",\"body\":\"x\"}}";
-    try std.testing.expectEqual(@as(u64, 400), (try readMessage(a, try testArg(a, "application/json", colon, bob))).refused.status);
-}
-
-test "send: a BRC-231 message with a nonce is kept as the record it emitted (no session)" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    try testing.expectEqualStrings("ERR_INVALID_MESSAGEBOX", (try R.of(a, "application/json", colon, bob)).code);
+    const badkey = "{\"message\":{\"recipient\":\"04ab\",\"messageBox\":\"inbox\",\"body\":\"x\"}}";
+    try testing.expectEqualStrings("ERR_INVALID_RECIPIENT_KEY", (try R.of(a, "application/json", badkey, bob)).code);
+    try testing.expectEqualStrings("ERR_MESSAGE_REQUIRED", (try R.of(a, "application/json", "{}", bob)).code);
+    try testing.expectEqualStrings("ERR_BAD_BODY", (try R.of(a, "application/json", "{", bob)).code);
+    // A CBOR body whose bytes are not canonical dag-cbor (a map with its keys out of order).
     var mm = cbor.MapBuilder.init(a);
     try mm.put("recipient", .{ .bytes = sk.unhex(a, alice_hex).? });
     try mm.put("messageBox", cbor.string("chat"));
-    try mm.put("body", .{ .bytes = try cbor.encode(a, cbor.string("hello")) });
-    try mm.put("nonce", .{ .bytes = &[_]u8{ 1, 2, 3 } });
-    var b = cbor.MapBuilder.init(a);
-    try b.put("message", mm.value());
-    const arg = try testArg(a, "application/cbor", try cbor.encode(a, b.value()), sk.unhex(a, bob_hex).?);
-    const msg = (try readMessage(a, arg)).ok;
-    try std.testing.expect(msg.rec.get("session") == null);
-    try std.testing.expect(msg.rec.get("nonce") != null);
-    const r = try (try sentAnswer(a, msg, arg)).value(a);
-    try std.testing.expectEqualStrings("application/cbor", Value.str(r.get("type")).?);
+    try mm.put("body", .{ .bytes = &[_]u8{ 0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x02 } });
+    const nc = try cbor.encode(a, try kv(a, &.{.{ .key = "message", .value = mm.value() }}));
+    const r = try R.of(a, "application/cbor", nc, bob);
+    try testing.expectEqualStrings("ERR_INVALID_MESSAGE_BODY", r.code);
+    try testing.expect(r.cbor);
+    try testing.expect((try r.resp(a)).cbor);
 }
 
-test "acknowledge: only the listed ids go, counted as acknowledged" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "send: a BRC-231 message — the body's bytes kept; a nonce kept as today; the answer's messageId is the id" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const one = try cbor.cidOfValue(a, cbor.string("one"));
-    const two = try cbor.cidOfValue(a, cbor.string("two"));
-    var ms: [2]Value = undefined;
-    for ([_][]const u8{ one, two }, 0..) |c, i| {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("id", cbor.cidv(c));
-        try m.put("at", cbor.int(1));
-        ms[i] = m.value();
-    }
-    const l = try listRecord(a, sk.unhex(a, alice_hex).?, "inbox", 3, &ms);
-    const r = try without(a, l, &.{two});
-    try std.testing.expectEqual(@as(usize, 1), r.removed);
-    try std.testing.expectEqual(@as(i128, 4), r.acked);
-    try std.testing.expectEqual(@as(usize, 1), r.kept.len);
-    try std.testing.expectEqualSlices(u8, one, Value.cidOf(r.kept[0].get("id")).?);
-    try std.testing.expectEqual(@as(usize, 0), (try without(a, l, &.{})).removed);
+    const inner = try cbor.encode(a, try kv(a, &.{.{ .key = "amount", .value = cbor.int(1) }}));
+    var mm = cbor.MapBuilder.init(a);
+    try mm.put("recipient", .{ .bytes = sk.unhex(a, alice_hex).? });
+    try mm.put("messageBox", cbor.string("transaction-delivery"));
+    try mm.put("body", .{ .bytes = inner });
+    const arg = try testArg(a, "application/cbor", try cbor.encode(a, try kv(a, &.{.{ .key = "message", .value = mm.value() }})), sk.unhex(a, bob_hex).?);
+    const msg = (try readMessage(a, arg)).ok;
+    try testing.expect(msg.cbor and !msg.json);
+    try testing.expectEqualSlices(u8, inner, msg.body.bytes);
+    const f = try inEmit(a, msg, 0, null);
+    try testing.expect(f.get("json") == null and f.get("nonce") == null);
+    const id = try cbor.cidOfValue(a, f);
+    const r = try (try sentAnswer(a, msg, id, arg)).value(a);
+    try testing.expectEqualStrings("application/cbor", Value.str(r.get("type")).?);
+    const b = try cbor.decode(a, Value.bytesOf(r.get("body")).?);
+    try testing.expectEqualStrings(try cid.format(a, id), Value.str(b.get("messageId")).?);
+    try testing.expectEqualStrings(try cid.format(a, id), Value.str(b.get("id")).?);
+
+    try mm.put("nonce", .{ .bytes = &[_]u8{ 1, 2, 3 } });
+    const arg2 = try testArg(a, "application/cbor", try cbor.encode(a, try kv(a, &.{.{ .key = "message", .value = mm.value() }})), sk.unhex(a, bob_hex).?);
+    const f2 = try inEmit(a, (try readMessage(a, arg2)).ok, 0, null);
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, Value.bytesOf(f2.get("nonce")).?);
+    try testing.expect(f2.get("json") == null);
 }
 
-test "the state record: lists sorted by recipient, then box; a list answer per format" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+/// Five facts m0…m4 of one box at places s = 10…14.
+fn testRows(a: Allocator) ![5]Placed {
+    var rows: [5]Placed = undefined;
+    const thread = try cbor.cidOfValue(a, cbor.string("thread"));
+    for (&rows, 0..) |*r, i| {
+        r.* = .{
+            .place = try kv(a, &.{ .{ .key = "s", .value = cbor.int(10 + i) }, .{ .key = "i", .value = cbor.int(0) }, .{ .key = "thread", .value = cbor.cidv(thread) } }),
+            .cid = try cbor.cidOfValue(a, cbor.int(i)),
+            .record = .null,
+        };
+    }
+    return rows;
+}
+
+fn placeS(p: Value) ?i128 {
+    return if (p == .null) null else Value.intOf(p.get("s"));
+}
+
+test "ackState: the floor is the newest message such that it and every one before it are acknowledged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try testRows(a);
+    const m = [_][]const u8{ rows[0].cid, rows[1].cid, rows[2].cid, rows[3].cid, rows[4].cid };
+
+    // The oldest: the floor moves onto it.
+    const s1 = try ackState(a, .null, &rows, &.{}, &.{m[0]});
+    try testing.expectEqual(@as(?i128, 10), placeS(s1.floor));
+    try testing.expectEqual(@as(usize, 0), s1.above.len);
+    try testing.expectEqual(@as(usize, 1), s1.acked.len);
+
+    // One in the middle: the floor stays, it goes above.
+    const s2 = try ackState(a, .null, &rows, &.{}, &.{m[2]});
+    try testing.expect(s2.floor == .null);
+    try testing.expectEqual(@as(usize, 1), s2.above.len);
+    try testing.expectEqualSlices(u8, m[2], s2.above[0]);
+
+    // Then the two below it: the floor jumps past the one above.
+    const s3 = try ackState(a, s2.floor, &rows, s2.above, &.{ m[1], m[0] });
+    try testing.expectEqual(@as(?i128, 12), placeS(s3.floor));
+    try testing.expectEqual(@as(usize, 0), s3.above.len);
+    try testing.expectEqual(@as(usize, 2), s3.acked.len);
+    try testing.expectEqualSlices(u8, m[0], s3.acked[0]); // place order, not the request's
+
+    // All of them: the floor is the newest.
+    try testing.expectEqual(@as(?i128, 14), placeS((try ackState(a, .null, &rows, &.{}, &m)).floor));
+
+    // An id not among the rows, one already above, one named twice: nothing new, or once.
+    const other = try cbor.cidOfValue(a, cbor.string("not here"));
+    const s4 = try ackState(a, s2.floor, &rows, s2.above, &.{ other, m[2] });
+    try testing.expectEqual(@as(usize, 0), s4.acked.len);
+    try testing.expect(s4.floor == .null);
+    try testing.expectEqual(@as(usize, 1), s4.above.len);
+    try testing.expectEqual(@as(usize, 1), (try ackState(a, .null, &rows, &.{}, &.{ m[3], m[3] })).acked.len);
+
+    // Read after a floor: the rows after it only; the floor carried when nothing moves.
+    const after = rows[3..];
+    const s5 = try ackState(a, rows[2].place, after, &.{}, &.{m[4]});
+    try testing.expectEqual(@as(?i128, 12), placeS(s5.floor));
+    try testing.expectEqualSlices(u8, m[4], s5.above[0]);
+}
+
+test "backlog: the rows less above, in order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try testRows(a);
+    const b = try backlog(a, &rows, &.{ rows[1].cid, rows[3].cid });
+    try testing.expectEqual(@as(usize, 3), b.len);
+    try testing.expectEqualSlices(u8, rows[0].cid, b[0].cid);
+    try testing.expectEqualSlices(u8, rows[2].cid, b[1].cid);
+    try testing.expectEqualSlices(u8, rows[4].cid, b[2].cid);
+}
+
+test "the ack fact: its name, its state, read back as the next acknowledgment and the list read it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try testRows(a);
+    const k = sk.unhex(a, alice_hex).?;
+    const st = try ackState(a, .null, &rows, &.{}, &.{ rows[0].cid, rows[2].cid });
+    const f = try ackEmit(a, k, "box two", st, 7, null);
+    try testing.expectEqualStrings("messagebox/ack/" ++ alice_hex ++ "/626f782074776f", Value.str(f.get("event")).?);
+    try testing.expectEqualStrings("box two", Value.str(f.get("box")).?);
+    try testing.expectEqualSlices(u8, k, Value.bytesOf(f.get("recipient")).?);
+    try testing.expectEqual(@as(usize, 2), f.get("acked").?.array.len);
+    // Through dag-cbor, as the index hands the record back.
+    const back = try stateOf(a, try cbor.decode(a, try cbor.encode(a, f)));
+    try testing.expectEqual(@as(?i128, 10), placeS(back.floor));
+    try testing.expectEqual(@as(usize, 1), back.above.len);
+    try testing.expectEqualSlices(u8, rows[2].cid, back.above[0]);
+    // No ack yet: no floor, nothing above. A null floor survives the round trip.
+    const none = try stateOf(a, null);
+    try testing.expect(none.floor == .null and none.above.len == 0);
+    const nf = try ackEmit(a, k, "x", .{ .floor = .null, .above = &.{rows[1].cid}, .acked = &.{rows[1].cid} }, 0, null);
+    try testing.expect((try stateOf(a, try cbor.decode(a, try cbor.encode(a, nf)))).floor == .null);
+}
+
+test "inBoxOf: an in fact of the key's, by its record and name; anything else is not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = sk.unhex(a, alice_hex).?;
+    const rec = struct {
+        fn of(al: Allocator, kind: []const u8, ap: []const u8, name: []const u8, box: []const u8) !Value {
+            return kv(al, &.{ .{ .key = "kind", .value = cbor.string(kind) }, .{ .key = "app", .value = cbor.string(ap) }, .{ .key = "event", .value = cbor.string(name) }, .{ .key = "box", .value = cbor.string(box) } });
+        }
+    }.of;
+    const name = try inName(a, k, "box two");
+    try testing.expectEqualStrings("box two", (try inBoxOf(a, try rec(a, "event", "messagebox", name, "box two"), k)).?);
+    try testing.expect((try inBoxOf(a, try rec(a, "event", "messagebox", name, "inbox"), k)) == null);
+    try testing.expect((try inBoxOf(a, try rec(a, "event", "other", name, "box two"), k)) == null);
+    try testing.expect((try inBoxOf(a, try rec(a, "mail", "messagebox", name, "box two"), k)) == null);
+    try testing.expect((try inBoxOf(a, try rec(a, "event", "messagebox", try inName(a, sk.unhex(a, bob_hex).?, "box two"), "box two"), k)) == null);
+    try testing.expect((try inBoxOf(a, try rec(a, "event", "messagebox", try ackName(a, k, "box two"), "box two"), k)) == null);
+}
+
+test "listed: a JSON item and a CBOR item, as each client reads them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const c = try cbor.cidOfValue(a, cbor.string("x"));
-    var ls = [_]List{
-        .{ .recipient = sk.unhex(a, bob_hex).?, .box = "b", .cid = c },
-        .{ .recipient = sk.unhex(a, alice_hex).?, .box = "z", .cid = c },
-        .{ .recipient = sk.unhex(a, alice_hex).?, .box = "a", .cid = c },
-    };
-    const r = try rootRecord(a, &ls);
-    const back = try listsOf(a, r);
-    try std.testing.expectEqual(@as(usize, 3), back.len);
-    // By the key's bytes: bob's (02…) before alice's (03…), then alice's boxes in order.
-    try std.testing.expectEqualStrings("b", back[0].box);
-    try std.testing.expectEqualStrings("a", back[1].box);
-    try std.testing.expectEqualStrings("z", back[2].box);
     const bytes = try cbor.encode(a, cbor.string("hi"));
     const j = try listed(a, false, c, .null, bytes, sk.unhex(a, bob_hex).?, 1_790_000_000_250);
-    try std.testing.expectEqualStrings("{\"message\":\"hi\"}", Value.str(j.get("body")).?);
-    try std.testing.expectEqualStrings("2026-09-21T14:13:20.250Z", Value.str(j.get("createdAt")).?);
-    const cb = try listed(a, true, c, .null, bytes, sk.unhex(a, bob_hex).?, 0);
-    try std.testing.expectEqualSlices(u8, bytes, Value.bytesOf(cb.get("body")).?);
+    try testing.expectEqualStrings("{\"message\":\"hi\"}", Value.str(j.get("body")).?);
+    try testing.expectEqualStrings("2026-09-21T14:13:20.250Z", Value.str(j.get("createdAt")).?);
+    try testing.expectEqualStrings(bob_hex, Value.str(j.get("sender")).?);
+    const rec = try kv(a, &.{.{ .key = "box", .value = cbor.string("inbox") }});
+    const cb = try listed(a, true, c, rec, bytes, sk.unhex(a, bob_hex).?, 0);
+    try testing.expectEqualSlices(u8, bytes, Value.bytesOf(cb.get("body")).?);
+    try testing.expectEqualStrings("inbox", Value.str(cb.get("message").?.get("box")).?);
+    try testing.expectEqualStrings(try cid.format(a, c), Value.str(cb.get("messageId")).?);
 }
 
-test "list: no caller is 401; a filter's answer wraps the response" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "the manifest: the three rows, nothing the kernel does not take" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r = try (try failure(a, false, 401, "ERR_AUTH_REQUIRED", "listMessages needs an authenticated caller")).value(a);
-    const f = try filterAnswer(a, r);
-    try std.testing.expectEqual(@as(i128, 401), Value.intOf(f.get("answer").?.get("status")).?);
+    const m = try dagjson.decode(a, @import("app_json").text);
+    const fields = [_][]const u8{ "kind", "name", "version", "programs", "roles", "routes", "config", "provides", "requires", "calls", "services", "description" };
+    for (m.map) |e| {
+        const known = for (fields) |f| {
+            if (eql(u8, f, e.key)) break true;
+        } else false;
+        try testing.expect(known);
+    }
+    try testing.expectEqualStrings("messagebox", Value.str(m.get("name")).?);
+    try testing.expectEqualStrings("bin/messagebox.wasm", Value.str(m.get("programs").?.get("messagebox")).?);
+    try testing.expectEqualStrings(DEFAULT_INDEX, indexHead(m));
+    const rows = m.get("routes").?.array;
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    const want = [_][4][]const u8{
+        .{ "request", "/messagebox/sendMessage", "user", "messagebox.send" },
+        .{ "request", "/messagebox/acknowledgeMessage", "user", "messagebox.acknowledge" },
+        .{ "read", "/messagebox/listMessages", "user", "messagebox.list" },
+    };
+    for (rows, want) |r, w| {
+        try testing.expectEqualStrings(w[0], Value.str(r.get("kind")).?);
+        try testing.expectEqualStrings(w[1], Value.str(r.get("path")).?);
+        try testing.expectEqualStrings(w[2], Value.str(r.get("role")).?);
+        try testing.expectEqualStrings(w[3], Value.str(r.get("handler")).?);
+    }
+    try testing.expectEqualStrings("messagebox.hosted", Value.str(rows[0].get("checks").?.array[0]).?);
+    try testing.expectEqual(@as(usize, 1), rows[0].get("checks").?.array.len);
+    try testing.expect(rows[1].get("checks") == null and rows[2].get("checks") == null);
+    try testing.expect(std.mem.indexOf(u8, Value.str(m.get("description")).?, "NEWEST") != null);
 }

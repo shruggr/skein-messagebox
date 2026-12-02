@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "messagebox",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "programs": {
     "messagebox": "bin/messagebox.wasm"
   },
@@ -10,38 +10,26 @@
       "index": "onboard/index"
     }
   },
-  "provides": [],
-  "requires": [],
-  "filters": {
-    "hosted": "messagebox.hosted",
-    "list": "messagebox.list"
-  },
   "routes": [
     {
-      "transport": "http",
-      "address": "/sendMessage",
-      "filters": [
-        "kernel.brc104",
-        "hosted"
-      ],
+      "kind": "request",
+      "path": "/messagebox/sendMessage",
+      "role": "user",
+      "checks": ["messagebox.hosted"],
       "handler": "messagebox.send"
     },
     {
-      "transport": "http",
-      "address": "/acknowledgeMessage",
-      "filters": [
-        "kernel.brc104"
-      ],
+      "kind": "request",
+      "path": "/messagebox/acknowledgeMessage",
+      "role": "user",
       "handler": "messagebox.acknowledge"
     },
     {
-      "transport": "http",
-      "address": "/listMessages",
-      "filters": [
-        "kernel.brc104",
-        "list"
-      ]
+      "kind": "read",
+      "path": "/messagebox/listMessages",
+      "role": "user",
+      "handler": "messagebox.list"
     }
   ],
-  "description": "The hosted BRC-33 messagebox: one skein keeps a mailbox for every key it hosts (the keys of config.messagebox.index's record, onboard/index in a host skein). POST /messagebox/sendMessage (kernel.brc104, then the filter hosted: the recipient a hosted key, else 403 ERR_ACCOUNT_REQUIRED, nothing logged) stores the message and adds it to {recipient, box}'s list in the request's step; POST /messagebox/acknowledgeMessage (kernel.brc104) removes ids from the caller's own lists in its step; POST /messagebox/listMessages (kernel.brc104, then the filter list) is a read: the caller's box, nothing logged. JSON (BRC-33) or dag-cbor (BRC-231, application/cbor)."
+  "description": "The hosted BRC-33 / BRC-231 messagebox (skein next, event-first): one instance keeps a messagebox for every key in the record of the head config.messagebox.index (onboard/index). Its storage is facts, no head: a message is the fact messagebox/in/<recipient hex>/<box as hex of its UTF-8> (its CID the message id); an acknowledgment is the fact messagebox/ack/<recipient hex>/<box hex>, carrying the box's state after it: floor, the place of the NEWEST message such that it and every message before it in the box are acknowledged (null when there is none), and above, the acknowledged ids after the floor. A box's list is exactly its in facts after the floor (events {name, after: floor}) less above. POST /messagebox/sendMessage (signed, role user; the check messagebox.hosted: the recipient hosted here, else 403 ERR_ACCOUNT_REQUIRED, nothing logged) emits one in fact; POST /messagebox/acknowledgeMessage (signed, role user) emits one ack fact per box it acknowledged something in; POST /messagebox/listMessages (signed read, role user) answers the caller's box from the event index. JSON (BRC-33) or dag-cbor (BRC-231, application/cbor)."
 }

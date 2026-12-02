@@ -1,72 +1,97 @@
 # skein-messagebox
 
-The hosted BRC-33 messagebox for a [skein](https://github.com/shruggr/skein):
-one skein keeps a mailbox for every key it hosts — one mailbox per key, boxes
-inside it. In a host skein the hosted keys are the registered handles
-(skein-onboard records each in `onboard/index`), and a handle's messagebox URL
-is the skein's own URL plus `/messagebox`
-(`https://accounts.testnet.1sat.app/messagebox`). Version **0.1.0**.
+The hosted BRC-33 / BRC-231 messagebox for a [skein](https://github.com/shruggr/skein) instance on
+skein `next`: one instance keeps a messagebox for every key it hosts. In a host instance the hosted keys
+are the registered handles (skein-onboard records each in `onboard/index`), and a handle's messagebox URL
+is the instance's own URL plus `/messagebox` (`https://accounts.1sat.app/messagebox`). Version **0.2.0**.
 
-Mail addressed to the skein itself is not this app's: it arrives at the skein's
-own `/sendMessage` (the stock `mail` program).
+LOCAL ONLY on `next`: the SDK is a path dependency (`../wt-skein-sdk-next`, skein-sdk's `next` worktree).
 
-## What it is
+## Storage is facts
 
-One program, `bin/messagebox.wasm`, on three routes installed under
-`/messagebox/` (skein `docs/APPS.md` §2). Every request is signed on a BRC-104
-session: the kernel's `kernel.brc104` filter checks the session and the
-signature, and the session's key is the **principal**. A standard client
-shakes hands at the top of the domain (BRC-104; the SDK's AuthFetch) — the
-same skein, the same key — and posts under the messagebox URL.
+The app keeps no head and no second copy of anything. A message is a fact; an acknowledgment is another
+fact; a box's list is what the facts say. `<box hex>` is the lower-case hex of the box's UTF-8 bytes (a
+box may hold a space or a `/`; a fact's name may not), and the record carries the box as text too.
 
-| route | filters | handler | what happens |
+| fact | when | record (the kernel adds `kind: "event"`, `event`, `app: "messagebox"`) |
+|---|---|---|
+| `messagebox/in/<recipient hex>/<box hex>` | one per accepted send | `{recipient, box, sender, body: <CID of the body's dag-cbor block>, json?: true, nonce?, subject?, at, request: <CID of the signed request record>}` |
+| `messagebox/ack/<recipient hex>/<box hex>` | one per box an acknowledgment acknowledged something in | `{recipient, box, floor, above, acked, at, request}` |
+
+- A message's id is its `in` fact's CID.
+- `floor` is the place (`{s, i, thread}`, as the kernel's `events` answers one) of the NEWEST message such
+  that it and every message before it in the box are acknowledged; `null` when there is none.
+- `above` is the acknowledged ids after the floor; `acked` the ids that acknowledgment acknowledged.
+- A box's list is exactly `events {name: <in name>, after: floor}` less `above`, with the floor and
+  `above` of the box's latest `ack` fact: one backward step in the index and the unacknowledged backlog,
+  however long the box's history.
+- Nothing is deleted: an acknowledged message stops being listed.
+
+## Rows
+
+One program, `bin/messagebox.wasm`; three rows in `etc/app.json`. Every request is signed (BRC-104); the
+kernel checks the signature, and the signer's key is the caller.
+
+| row | kind, role | runs | what happens |
 |---|---|---|---|
-| `POST /messagebox/sendMessage` | `kernel.brc104`, `hosted` | `send` | the message stored and added to `{recipient, box}`'s list in the request's own step |
-| `POST /messagebox/acknowledgeMessage` | `kernel.brc104` | `acknowledge` | the ids removed from the caller's own lists, in the request's own step |
-| `POST /messagebox/listMessages` | `kernel.brc104`, `list` | (none: a read route) | the caller's box, answered by the filter; nothing is logged |
+| `POST /messagebox/sendMessage` | request, `user`, check `messagebox.hosted` | step `send` | the body's block put, one `in` fact emitted; answered with its CID |
+| `POST /messagebox/acknowledgeMessage` | request, `user` | step `acknowledge` | each id looked up; the caller's own `in` facts, grouped by box; one `ack` fact per box |
+| `POST /messagebox/listMessages` | read, `user` | `list` | the caller's box from the event index; nothing written |
 
-- **`hosted`** (a filter, before `send`): the recipient must be a key in the
-  configured index, and not this skein's own; else the request is answered 403
-  `ERR_ACCOUNT_REQUIRED`. A body `send` would refuse is answered here with the
-  same refusal. A refused send writes no entry.
-- **`list`** (a filter): the principal's box, as `{answer: …}`. No principal:
-  401.
-- `send` trusts its route's `hosted` filter: a root who routes to `send`
-  without that filter hosts everyone.
+- **`hosted`** (the check, before anything is logged): the request's message is read (any 400 `send` would
+  give is given here), and the recipient must be a key of the configured index's record and not this
+  instance's own; else 403 `ERR_ACCOUNT_REQUIRED`. A check's refusal is written by the host as JSON
+  `{status: "error", code, description}`, for a BRC-231 request too.
+- `send` trusts its row's check: a root who routes to `send` without it hosts everyone.
+- The acknowledgment's lookup decides which box an id is in; the box's event index decides whether it is
+  one of the box's messages. An id that is not, or is acknowledged already, does nothing; when nothing
+  was newly acknowledged the answer is 400 `ERR_INVALID_ACKNOWLEDGMENT`.
 
-The answers are BRC-33's (JSON) or BRC-231's (dag-cbor, an
-`application/cbor` request), and the mail record is the shape skein's stock
-messagebox kept: `{kind: "mail", op: "put", sender, recipient, box, body:
-<cid>, json?, session}` — or, for a BRC-231 message carrying a `nonce`
-(another instance's emit), `{…, subject?, nonce}` with no session. A message's
-id is its record's CID.
+## Answers
 
-### Configuration
+As BRC-33 (JSON) or, for an `application/cbor` request, BRC-231 (dag-cbor):
 
-`config.messagebox` in the installed manifest:
+- `sendMessage` — JSON `{status: "success", message, results: [{recipient, messageId: <the client's
+  messageId, else the id>}], id}`; CBOR `{status: "success", messageId: <the id>, id}`. The client's
+  `messageId` is echoed, not kept.
+- `listMessages` — JSON `{status: "success", messages: [{messageId, body: <DAG-JSON text of {message:
+  <body>}>, sender: <hex>, createdAt, updatedAt}]}`; CBOR `{status: "success", messages: [{messageId,
+  body: <bytes>, sender: <33 bytes>, message: <the in fact record>}]}`. Oldest first; no paging (the
+  request's paging fields are ignored).
+- `acknowledgeMessage` — `{status: "success"}`; 400 `ERR_INVALID_MESSAGE_ID`, `ERR_INVALID_ACKNOWLEDGMENT`.
 
-| key | meaning |
-|---|---|
-| `index` | the head whose record's `keys` map (`{<key, hex>: …}`) lists the hosted keys (default `onboard/index`) |
+## Configuration
 
-### State
-
-The head `messagebox/mailbox` names `{kind: "mailbox", lists: [{recipient,
-box, list: <cid>}]}` (sorted by recipient, then box), each list `{kind:
-"mail-list", recipient, box, acked: <count>, messages: [{id: <mail cid>,
-at}]}` — the messages not yet acknowledged, in arrival order.
+`config.messagebox.index` in `etc/app.json`: the head whose record's `keys` map (`{<key, hex>: …}`) lists
+the hosted keys (default `onboard/index`).
 
 ## Build
 
-Zig 0.16.0 (`mise.toml`), over skein-sdk.
+Zig 0.16.0 (`mise.toml`), over skein-sdk `next`.
 
 ```
-zig build test   the body's checks, the lists, the answers — natively
+zig build test   natively: the names, the request, the facts, the acknowledgment state, the answers, the manifest
 zig build bin    bin/messagebox.wasm (committed; reproducible)
+zig build dist   zig-out/dist/messagebox/: etc/app.json and bin/messagebox.wasm, the clean install folder
 ```
 
-## Install
+## A working instance with skein's binary (skein `next` gohost)
 
-In a skein whose genesis no longer carries the stock messagebox routes under
-`/messagebox/` (skein ≥ 0.4.1); the host image installs it beside onboard
-(`images/host/etc/apps.json`).
+`image/` is an instance's image: the default image's rows (`etc/routes.json`, `etc/config.json`, copied
+from skein `images/default`) and `etc/apps.json` installing `../zig-out/dist/messagebox`. A messagebox
+needs no chain node.
+
+```
+zig build dist
+(cd <skein>/gohost && CGO_ENABLED=0 go build -o ~/bin/skein ./cmd/skein)
+skein run -home ~/.skein-mb &                       # listens on 127.0.0.1:8080
+skein create -home ~/.skein-mb accounts "$PWD/image"
+```
+
+The instance answers at `http://accounts.localhost:8080/messagebox/…` (or `/@accounts/messagebox/…`). The
+first signed `POST /kernel/claim` takes root; until skein-onboard runs on `next`, root seeds the hosted
+keys itself: `POST /kernel/objects` `{records: [{cid, bytes}]}` with the record `{kind: "onboard-index",
+handles: {}, keys: {<hex>: <handle>}}`, then `POST /kernel/head` `{name: "onboard/index", tree: <cid>}`.
+skein's `gohost/slice` `TestMessagebox` and `gohost/cmd/skein` `TestBinaryMessagebox` do exactly that and
+run the stock `@bsv/message-box-client` and 1sat-sdk's relay against it (`SKEIN_MESSAGEBOX_DIR`,
+`SKEIN_NODE_MODULES`, `SKEIN_1SAT_SDK_DIR`).
