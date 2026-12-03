@@ -18,6 +18,7 @@ box may hold a space or a `/`; a fact's name may not), and the record carries th
 | `messagebox/in/<recipient hex>/<box hex>` | one per recipient of an accepted send | `{recipient, box, sender, body: <CID of the body's dag-cbor block>, json?: true, nonce?, subject?, at, request: <CID of the signed request record>}` |
 | `messagebox/ack/<recipient hex>/<box hex>` | one per box an acknowledgment acknowledged something in | `{recipient, box, floor, above, acked, at, request}` |
 | `messagebox/perm/<recipient hex>/<box hex>/<sender hex \| all>` | one per permission set (`all`: box-wide) | `{recipient, box, sender: <33 bytes> \| null, fee: -1 \| 0, created: <the name's first set's at>, at, request}` |
+| `messagebox/device/<key hex>/<token hex>` | one per device register and unregister (`<token hex>`: the token's UTF-8 as hex) | `{recipient, token, device: <the client's deviceId> \| null, platform \| null, active, id?, created, at, request}` |
 
 - A message's id is its `in` fact's CID.
 - `floor` is the place (`{s, i, thread}`, as the kernel's `events` answers one) of the NEWEST message such
@@ -29,9 +30,14 @@ box may hold a space or a `/`; a fact's name may not), and the record carries th
 - Nothing is deleted: an acknowledged message stops being listed.
 - A permission now is its name's latest `perm` fact (one backward step). A send's fee is the sender's own
   permission, else the box-wide one, else 0.
-- Listing a key's permissions reads that key's own history of them: the kernel reads a name prefix whole
-  (every fact under it, then the last per name), and only the key's own signed requests write under its
-  prefix. Its cost is the number of times the key set a permission, not anyone else's activity.
+- A device registration now is its name's latest `device` fact (`active: false` once unregistered). Its
+  id, a positive integer as the stock client wants, is the place's step number `s` of the registration's
+  first fact; later facts of the same registration carry it as `id`. A registration after an
+  unregistration starts a new one (a new id).
+- Listing a key's permissions or devices reads that key's own history of them: the kernel reads a name
+  prefix whole (every fact under it, then the last per name), and only the key's own signed requests write
+  under its prefix. Its cost is the number of times the key set a permission or (un)registered a device,
+  not anyone else's activity.
 
 ## Rows
 
@@ -47,6 +53,9 @@ kernel checks the signature, and the signer's key is the caller.
 | `GET /messagebox/permissions/get` | read, `user` | `getPermission` | the caller's permission for `messageBox` and `sender?` (exactly that one, or null) |
 | `GET /messagebox/permissions/list` | read, `user` | `listPermissions` | the caller's permissions (`messageBox?`, `limit` ≤ 100, `offset`, `createdAtOrder`), `totalCount` |
 | `GET /messagebox/permissions/quote` | read, `user` | `quote` | the fee per `recipient` (one or up to 100) for `messageBox`; delivery fee 0 |
+| `POST /messagebox/registerDevice` | request, `user`, check `messagebox.member` | step `registerDevice` | one `device` fact; answered with its id |
+| `POST /messagebox/unregisterDevice` | request, `user`, check `messagebox.member` | step `unregisterDevice` | one `device` fact (`active: false`) when the caller holds that registration; else nothing |
+| `GET /messagebox/devices` | read, `user` | `devices` | the caller's live registrations, the most recently updated first (`limit` ≤ 100, `offset`) |
 
 - **`hosted`** (the check, before anything is logged): the request's message is read (any 400 `send` would
   give is given here), and every recipient must be a key of the configured index's record and not this
@@ -109,7 +118,15 @@ As BRC-33 (JSON) or, for an `application/cbor` request, BRC-231 (dag-cbor):
   totalForPayableRecipients}}`; 400 `ERR_MISSING_PARAMETERS`, `ERR_INVALID_MESSAGE_BOX`,
   `ERR_TOO_MANY_RECIPIENTS`, `ERR_INVALID_PUBLIC_KEY`, `ERR_DUPLICATE_RECIPIENT`. Any key is quoted, hosted
   here or not.
-- The permission routes have no BRC-231 form in the standard; they answer JSON (a body sent as
+- `registerDevice` — body `{fcmToken, deviceId?, platform?: "ios" | "android" | "web"}` → `{status:
+  "success", message: "Device registered successfully for push notifications", deviceId: <the id>}`; 400
+  `ERR_INVALID_FCM_TOKEN`, `ERR_INVALID_DEVICE_ID`, `ERR_INVALID_PLATFORM`. Registering again keeps the id.
+- `unregisterDevice` — body `{fcmToken}` → `{status: "success", message: "Device unregistered from push
+  notifications"}`, whether or not the caller held it (Go's; no stock client calls it).
+- `devices` — `{status: "success", limit, offset, devices: [{id, deviceId, platform, fcmToken: "..." + its
+  last 10 characters, active: true, createdAt, updatedAt, lastUsed}]}`; 400 `ERR_INVALID_LIMIT`,
+  `ERR_INVALID_OFFSET`. Nothing pushes to a phone yet; `lastUsed` is the last registration's time.
+- The permission and device routes have no BRC-231 form in the standard; they answer JSON (a body sent as
   `application/cbor` is read and answered in dag-cbor with the same keys).
 
 ## What differs from the standard MessageBox server, and why
@@ -125,7 +142,11 @@ Payments are a later package: a step cannot take a payment yet (it has no wallet
   box. A key blocks with -1.
 - **Hosted keys only.** The standard hosts every key; here a send to a key not hosted is 403
   `ERR_ACCOUNT_REQUIRED` (a batch naming one is refused whole), and only a hosted key may set permissions
-  (the reads are open).
+  or (un)register devices (the reads are open).
+- **Devices as the Go server has them.** The two standard servers differ: the TypeScript one gives a token
+  to one identity (another's register is 409) and has no `unregisterDevice`; the Go one keeps a
+  registration per identity and token (a wallet's profiles may share a token) and has `unregisterDevice`.
+  This app follows the Go one. No push is sent yet (a later package).
 
 ## Configuration
 
@@ -137,7 +158,8 @@ the hosted keys (default `onboard/index`).
 Zig 0.16.0 (`mise.toml`), over skein-sdk `next`.
 
 ```
-zig build test   natively: the names, the request, the facts, the acknowledgment state, the answers, the manifest
+zig build test   natively: the names, the request, the facts, the acknowledgment state, paging, permissions,
+                 quotes, batches, devices, the query string, the answers, the manifest
 zig build bin    bin/messagebox.wasm (committed; reproducible)
 zig build dist   zig-out/dist/messagebox/: etc/app.json and bin/messagebox.wasm, the clean install folder
 ```
@@ -161,7 +183,8 @@ keys itself: `POST /kernel/objects` `{records: [{cid, bytes}]}` with the record 
 handles: {}, keys: {<hex>: <handle>}}`, then `POST /kernel/head` `{name: "onboard/index", tree: <cid>}`.
 skein's `gohost/slice` `TestMessagebox` and `gohost/cmd/skein` `TestBinaryMessagebox` do exactly that and
 run the stock `@bsv/message-box-client` and 1sat-sdk's relay against it (`SKEIN_MESSAGEBOX_DIR`,
-`SKEIN_NODE_MODULES`, `SKEIN_1SAT_SDK_DIR`).
+`SKEIN_NODE_MODULES`, `SKEIN_1SAT_SDK_DIR`). `TestBinaryMessageboxAPI` runs the rest of the API the same way
+(paging, permissions and quotes, batch sends, device rows; `testdata/messagebox-api.mjs`).
 
 ## The live channel: the messagebox server (`server/`)
 

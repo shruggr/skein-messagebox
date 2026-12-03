@@ -11,6 +11,9 @@
 //!   GET  /messagebox/permissions/get     read, role user → getPermission       (permissions.zig)
 //!   GET  /messagebox/permissions/list    read, role user → listPermissions
 //!   GET  /messagebox/permissions/quote   read, role user → quote
+//!   POST /messagebox/registerDevice      request, role user, check messagebox.member → step registerDevice (devices.zig)
+//!   POST /messagebox/unregisterDevice    request, role user, check messagebox.member → step unregisterDevice
+//!   GET  /messagebox/devices             read, role user → devices
 //!
 //! The facts (`<box hex>` = the box's UTF-8 bytes in lower-case hex, so any box text makes one
 //! segment of a name):
@@ -23,6 +26,7 @@
 //!                                             in: {recipient, box, floor, above, acked, at, request}
 //!   messagebox/perm/<recipient hex>/<box hex>/<sender hex | all>
 //!                                             one per permission set (permissions.zig)
+//!   messagebox/device/<key hex>/<token hex>   one per device register / unregister (devices.zig)
 //!
 //! `floor` is the place ({s, i, thread}, as the kernel's `events` answers one) of the NEWEST message
 //! such that it and every message before it in the box are acknowledged, null when there is none;
@@ -42,6 +46,7 @@ const app = @import("app");
 const check = @import("check");
 const dagjson = @import("dagjson");
 const permissions = @import("permissions.zig");
+const devices = @import("devices.zig");
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -57,11 +62,13 @@ pub fn main() u8 {
 
 fn run(a: Allocator) !void {
     const in = try sk.input(a);
-    const f = route(in) orelse return sk.report("the messagebox app runs send, acknowledge and setPermission as request steps; hosted, allowed and member as checks; list, getPermission, listPermissions and quote as read rows' handlers");
+    const f = route(in) orelse return sk.report("the messagebox app runs send, acknowledge, setPermission, registerDevice and unregisterDevice as request steps; hosted, allowed and member as checks; list, getPermission, listPermissions, quote and devices as read rows' handlers");
     switch (f) {
         .send => return sk.answer(a, try (try send(a, in, in.get("args").?)).value(a)),
         .acknowledge => return sk.answer(a, try (try acknowledge(a, in, in.get("args").?)).value(a)),
         .setPermission => return sk.answer(a, try (try permissions.set(a, in, in.get("args").?)).value(a)),
+        .registerDevice => return sk.answer(a, try (try devices.register(a, in, in.get("args").?)).value(a)),
+        .unregisterDevice => return sk.answer(a, try (try devices.unregister(a, in, in.get("args").?)).value(a)),
         .hosted => return sk.answer(a, try hosted(a, in, try callArg(a, in))),
         .allowed => return sk.answer(a, try allowed(a, try callArg(a, in))),
         .member => return sk.answer(a, try member(a, in, try callArg(a, in))),
@@ -69,6 +76,7 @@ fn run(a: Allocator) !void {
         .getPermission => return sk.answer(a, try (try permissions.get(a, try callArg(a, in))).value(a)),
         .listPermissions => return sk.answer(a, try (try permissions.list(a, try callArg(a, in))).value(a)),
         .quote => return sk.answer(a, try (try permissions.quote(a, try callArg(a, in))).value(a)),
+        .devices => return sk.answer(a, try (try devices.list(a, try callArg(a, in))).value(a)),
     }
 }
 
@@ -77,11 +85,11 @@ fn callArg(a: Allocator, in: Value) !Value {
     return cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch sk.report("the argument is not dag-cbor");
 }
 
-pub const Fn = enum { send, acknowledge, setPermission, hosted, allowed, member, list, getPermission, listPermissions, quote };
+pub const Fn = enum { send, acknowledge, setPermission, registerDevice, unregisterDevice, hosted, allowed, member, list, getPermission, listPermissions, quote, devices };
 
-const steps = [_]Fn{ .send, .acknowledge, .setPermission };
+const steps = [_]Fn{ .send, .acknowledge, .setPermission, .registerDevice, .unregisterDevice };
 const checks = [_]Fn{ .hosted, .allowed, .member };
-const reads = [_]Fn{ .list, .getPermission, .listPermissions, .quote };
+const reads = [_]Fn{ .list, .getPermission, .listPermissions, .quote, .devices };
 
 fn named(comptime set: []const Fn, f: []const u8) ?Fn {
     inline for (set) |x| if (eql(u8, f, @tagName(x))) return x;
@@ -889,6 +897,11 @@ test "route: each function only the way the kernel runs it" {
     try testing.expectEqual(Fn.getPermission, route(try call(a, "getPermission", "read")).?);
     try testing.expectEqual(Fn.listPermissions, route(try call(a, "listPermissions", "read")).?);
     try testing.expectEqual(Fn.quote, route(try call(a, "quote", "read")).?);
+    try testing.expectEqual(Fn.registerDevice, route(try step(a, "registerDevice")).?);
+    try testing.expectEqual(Fn.unregisterDevice, route(try step(a, "unregisterDevice")).?);
+    try testing.expectEqual(Fn.devices, route(try call(a, "devices", "read")).?);
+    try testing.expect(route(try step(a, "devices")) == null);
+    try testing.expect(route(try call(a, "registerDevice", "read")) == null);
     try testing.expect(route(try step(a, "quote")) == null);
     try testing.expect(route(try call(a, "setPermission", "read")) == null);
     try testing.expect(route(try call(a, "member", "read")) == null);
@@ -1347,6 +1360,9 @@ test "the manifest: the rows, nothing the kernel does not take" {
         .{ "read", "/messagebox/permissions/get", "user", "messagebox.getPermission", "" },
         .{ "read", "/messagebox/permissions/list", "user", "messagebox.listPermissions", "" },
         .{ "read", "/messagebox/permissions/quote", "user", "messagebox.quote", "" },
+        .{ "request", "/messagebox/registerDevice", "user", "messagebox.registerDevice", "messagebox.member" },
+        .{ "request", "/messagebox/unregisterDevice", "user", "messagebox.unregisterDevice", "messagebox.member" },
+        .{ "read", "/messagebox/devices", "user", "messagebox.devices", "" },
     };
     try testing.expectEqual(want.len, rows.len);
     for (rows, want) |r, w| {
@@ -1371,4 +1387,5 @@ test "the manifest: the rows, nothing the kernel does not take" {
 test {
     _ = @import("query.zig");
     _ = @import("permissions.zig");
+    _ = @import("devices.zig");
 }
