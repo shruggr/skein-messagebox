@@ -15,6 +15,10 @@ package main
 // multiformats; unset: SKIPPED; set but unusable: FAILED. SKEIN_1SAT_SDK_DIR: a 1sat-sdk checkout,
 // used read only; unset: the relay and the second install are SKIPPED and say so; set but unusable:
 // FAILED. The app is this repository's own: no zig-out/dist/messagebox → FAILED (run zig build dist).
+// SKEIN_ONBOARD_DIR: a skein-onboard folder (etc/app.json, bin/onboard.wasm, zig-out/dist/onboard): the
+// instance installs it beside the messagebox and the listeners are hosted by registering through it (MB2;
+// the binary's answer wait 200 ms: a registration with no certifier answers 202 when it ends); unset:
+// SKIPPED naming it; set but unusable: FAILED.
 
 import (
 	"context"
@@ -243,6 +247,7 @@ func TestBinaryLive(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "zig-out", "dist", "messagebox", "etc", "app.json")); err != nil {
 		t.Fatalf("no zig-out/dist/messagebox in %s (run `zig build dist` there): %v", root, err)
 	}
+	img := hostedImage(t, root, onboardApp(t), filepath.Join(root, "zig-out", "dist", "messagebox"))
 	dir := tmp(t)
 	bin := filepath.Join(dir, "skein-messagebox")
 	goBuild(t, ".", bin, ".")
@@ -256,7 +261,7 @@ func TestBinaryLive(t *testing.T) {
 	addr := ln.Addr().String()
 	ln.Close()
 	home := filepath.Join(dir, "home")
-	p := start(t, bin, "run", "-home", home, "-listen", addr)
+	p := start(t, bin, "run", "-home", home, "-listen", addr, "-answer-wait", "200ms")
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		if c, err := net.Dial("tcp", addr); err == nil {
 			c.Close()
@@ -266,7 +271,7 @@ func TestBinaryLive(t *testing.T) {
 			t.Fatalf("the binary did not listen\n%s", p.logs())
 		}
 	}
-	if out, err := exec.Command(stock, "create", "-home", home, instance, filepath.Join(root, "image")).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
+	if out, err := exec.Command(stock, "create", "-home", home, instance, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
 		t.Fatalf("skein create: %v %s", err, out)
 	}
 	port, caFile := tlsProxy(t, addr)
@@ -345,20 +350,28 @@ func TestBinaryLive(t *testing.T) {
 			t.Errorf("stop: %v", err)
 		}
 	}()
-	var ins int
-	if err := h.Pool().View(context.Background(), instance, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"prefix": "messagebox/in/"})
-		if err != nil {
-			return err
+	count := func(prefix string) int {
+		var n int
+		if err := h.Pool().View(context.Background(), instance, func(c *pool.Call) error {
+			r, err := c.Op("events", map[string]any{"prefix": prefix})
+			if err != nil {
+				return err
+			}
+			v, err := r.Value()
+			if err != nil {
+				return err
+			}
+			n = len(v.([]any))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		ins = len(v.([]any))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+		return n
+	}
+	ins := count("messagebox/in/")
+	// The listeners are hosted: the onboard app's key fact, one per install's listener.
+	if keys := count("onboard/key/"); keys != wantRuns {
+		t.Fatalf("onboard/key facts %d, want %d", keys, wantRuns)
 	}
 	want := perRun * wantRuns
 	if oneSat != "" {
@@ -367,6 +380,75 @@ func TestBinaryLive(t *testing.T) {
 	if ins != want {
 		t.Fatalf("in facts %d, want %d", ins, want)
 	}
+}
+
+// onboardEnv: the skein-onboard folder the listeners register through.
+const onboardEnv = "SKEIN_ONBOARD_DIR"
+
+// onboardApp: a copy of SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its config.onboard written for the
+// test (next has no install-time config) — or skip (unset) / fail (unusable). (A copy of server/live's
+// test helper: package main cannot import that package's test code.)
+func onboardApp(t *testing.T) string {
+	t.Helper()
+	dir := os.Getenv(onboardEnv)
+	if dir == "" {
+		t.Skipf("%s is not set: set it to a skein-onboard folder (etc/app.json, bin/onboard.wasm, zig-out/dist/onboard) to run this test (its listeners are hosted by registering through the onboard app)", onboardEnv)
+	}
+	for _, f := range []string{"etc/app.json", "bin/onboard.wasm", "zig-out/dist/onboard/etc/app.json"} {
+		if info, err := os.Stat(filepath.Join(dir, f)); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("%s=%s: %s is not a file there (%v)", onboardEnv, dir, f, err)
+		}
+	}
+	app := filepath.Join(t.TempDir(), "onboard")
+	if err := os.CopyFS(app, os.DirFS(filepath.Join(dir, "zig-out", "dist", "onboard"))); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(app, "etc", "app.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	// Without `messagebox` every registration is 503 ERR_NO_MESSAGEBOX.
+	m["config"] = map[string]any{"onboard": map[string]any{"domain": "localhost", "origin": "https://accounts.localhost",
+		"messagebox": "https://accounts.localhost/messagebox"}}
+	if b, err = json.MarshalIndent(m, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+// hostedImage: this repository's image rows (image/etc/routes.json and config.json) with apps.json
+// installing skein-onboard and the messagebox.
+func hostedImage(t *testing.T, root, onboard, messagebox string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "image")
+	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"routes.json", "config.json"} {
+		b, err := os.ReadFile(filepath.Join(root, "image", "etc", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "etc", f), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"install": []string{onboard, messagebox}})
+	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func sameJSON(a, b string) bool {

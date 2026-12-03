@@ -1,6 +1,9 @@
 //! messagebox: the hosted BRC-33 / BRC-231 messagebox, a skein app (skein next, event-first). One
 //! instance keeps a messagebox for every key it hosts. Its storage is facts and nothing else: a
 //! message is a fact, an acknowledgment is another fact, a box's list is what the facts say. No head.
+//! A key is hosted here when the registration app installed beside it has a fact for it:
+//! `<config.messagebox.hosted>/<key hex>` (default `onboard/key/…`, skein-onboard's one fact per
+//! registered key, emitted in the registration's first step); one row means hosted.
 //!
 //! The rows (etc/app.json; every request signed, the kernel checks the signature, `caller` the key):
 //!
@@ -53,8 +56,9 @@ const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
 pub const NAME = "messagebox";
-/// The index a host's registration app keeps (`config.messagebox.index`'s default in etc/app.json).
-pub const DEFAULT_INDEX = "onboard/index";
+/// The fact-name base of the hosted keys (`config.messagebox.hosted`'s default in etc/app.json): the
+/// registration app's one fact per registered key, skein-onboard's `onboard/key/<key hex>`.
+pub const DEFAULT_HOSTED = "onboard/key";
 
 pub fn main() u8 {
     return sk.main(NAME, run);
@@ -139,21 +143,26 @@ pub fn ackName(a: Allocator, key: []const u8, box: []const u8) ![]u8 {
 
 // ---------------------------------------------------------------- configuration
 
-/// `config.messagebox.index` of an app record: the head naming the hosted keys.
-pub fn indexHead(manifest: Value) []const u8 {
+/// `config.messagebox.hosted` of an app record: the fact-name base of the hosted keys (absent or
+/// empty: DEFAULT_HOSTED). The old `index` (a head) is not read.
+pub fn hostedBase(manifest: Value) []const u8 {
     const all: Value = manifest.get("config") orelse .null;
     const c: Value = all.get(NAME) orelse .null;
-    const h = Value.str(c.get("index")) orelse return DEFAULT_INDEX;
-    return if (h.len == 0) DEFAULT_INDEX else h;
+    const h = Value.str(c.get("hosted")) orelse return DEFAULT_HOSTED;
+    return if (h.len == 0) DEFAULT_HOSTED else h;
 }
 
-/// Whether `key` (33 bytes) is hosted by the index record (its `keys` map, by hex), and not this instance's own.
-pub fn isHosted(a: Allocator, index: ?Value, key: []const u8, self: []const u8) !bool {
+/// `<base>/<key hex>`: the fact whose existence makes `key` hosted here.
+pub fn hostedName(a: Allocator, base: []const u8, key: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ base, try sk.hex(a, key) });
+}
+
+/// Whether `key` is hosted, given the latest fact of its hosted name (`row`): one row means hosted (the
+/// registration app emits it in the registration's first step, and nothing removes it); this
+/// instance's own key never is.
+pub fn isHostedRow(row: ?Placed, key: []const u8, self: []const u8) bool {
     if (eql(u8, key, self)) return false;
-    const idx = index orelse return false;
-    const keys: Value = idx.get("keys") orelse return false;
-    if (keys != .map) return false;
-    return keys.get(try sk.hex(a, key)) != null;
+    return row != null;
 }
 
 fn selfKey(in: Value) []const u8 {
@@ -397,10 +406,18 @@ pub fn sentAnswer(a: Allocator, msg: Message, ids: []const []const u8) !Resp {
 
 // ---------------------------------------------------------------- hosted (the check)
 
-/// The record of the index naming the hosted keys (`config.messagebox.index`'s head), or null.
-fn indexRecord(a: Allocator) !?Value {
-    const idx_head = indexHead(try app.manifestOf(a, NAME));
-    return if (try sk.head(a, idx_head)) |c| try sk.get(a, c) else null;
+/// What "hosted" is read against: the base (the app's own config) and this instance's own key.
+const Hosting = struct { base: []const u8, self: []const u8 };
+
+fn hostingOf(a: Allocator, in: Value) !Hosting {
+    return .{ .base = hostedBase(try app.manifestOf(a, NAME)), .self = selfKey(in) };
+}
+
+/// Whether `key` is hosted here: `events {name: "<base>/<key hex>", latest: true}` has a row (one
+/// backward step in the event index).
+fn isHostedKey(a: Allocator, h: Hosting, key: []const u8) !bool {
+    if (eql(u8, key, h.self)) return false;
+    return isHostedRow(try latest(a, try hostedName(a, h.base, key)), key, h.self);
 }
 
 fn hosted(a: Allocator, in: Value, arg: Value) !Value {
@@ -408,14 +425,17 @@ fn hosted(a: Allocator, in: Value, arg: Value) !Value {
         .ok => |m| m,
         .refused => |r| return check.reject(a, r.status, r.code, r.description),
     };
-    return hostedAnswer(a, try indexRecord(a), msg.recipients, selfKey(in));
+    const h = try hostingOf(a, in);
+    const flags = try a.alloc(bool, msg.recipients.len);
+    for (msg.recipients, flags) |r, *f| f.* = try isHostedKey(a, h, r);
+    return hostedAnswer(a, msg.recipients, flags);
 }
 
-/// The check's answer: every recipient hosted here, else 403 ERR_ACCOUNT_REQUIRED naming those that
-/// are not (the whole send refused, nothing logged).
-pub fn hostedAnswer(a: Allocator, index: ?Value, recipients: []const []const u8, self: []const u8) !Value {
+/// The check's answer, given whether each recipient is hosted: all of them, else 403
+/// ERR_ACCOUNT_REQUIRED naming those that are not (the whole send refused, nothing logged).
+pub fn hostedAnswer(a: Allocator, recipients: []const []const u8, flags: []const bool) !Value {
     var missing: std.ArrayList(u8) = .empty;
-    for (recipients) |r| if (!try isHosted(a, index, r, self)) {
+    for (recipients, flags) |r, ok| if (!ok) {
         if (missing.items.len > 0) try missing.appendSlice(a, ", ");
         try missing.appendSlice(a, try sk.hex(a, r));
     };
@@ -428,7 +448,7 @@ pub fn hostedAnswer(a: Allocator, index: ?Value, recipients: []const []const u8,
 /// unregisterDevice): the CALLER is hosted here. A key with no mailbox here has nothing to manage.
 fn member(a: Allocator, in: Value, arg: Value) !Value {
     const caller = Value.bytesOf(arg.get("caller")) orelse return check.reject(a, 401, "ERR_AUTHENTICATION_REQUIRED", "Authentication required.");
-    if (!try isHosted(a, try indexRecord(a), caller, selfKey(in)))
+    if (!try isHostedKey(a, try hostingOf(a, in), caller))
         return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", MEMBER_REFUSED);
     return check.pass(a, .{});
 }
@@ -843,15 +863,6 @@ fn testArg(a: Allocator, ct: ?[]const u8, body: []const u8, caller: ?[]const u8)
     return m.value();
 }
 
-fn testIndex(a: Allocator, hexes: []const []const u8) !Value {
-    var ks = cbor.MapBuilder.init(a);
-    for (hexes) |h| try ks.put(h, cbor.string("someone"));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string("onboard-index"));
-    try m.put("keys", ks.value());
-    return m.value();
-}
-
 fn kv(a: Allocator, entries: []const cbor.Entry) !Value {
     return .{ .map = try a.dupe(cbor.Entry, entries) };
 }
@@ -927,20 +938,22 @@ test "requestBody: the content type from the headers, parameters and case aside"
     try testing.expectEqual(@as(usize, 0), (try requestBody(a, try testArg(a, "application/json", "", null))).v.?.map.len);
 }
 
-test "hosted: a key in the index passes; any other key, and this instance's own, does not" {
+test "hosted: the base from the config, the fact's name, one row means hosted, never this instance's own" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const alice = sk.unhex(a, alice_hex).?;
-    const bob = sk.unhex(a, bob_hex).?;
     const self = sk.unhex(a, self_hex).?;
-    const idx = try testIndex(a, &.{ alice_hex, self_hex });
-    try testing.expect(try isHosted(a, idx, alice, self));
-    try testing.expect(!try isHosted(a, idx, bob, self));
-    try testing.expect(!try isHosted(a, idx, self, self));
-    try testing.expect(!try isHosted(a, null, alice, self));
-    try testing.expectEqualStrings("onboard/index", indexHead(try dagjson.decode(a, "{\"kind\":\"app\"}")));
-    try testing.expectEqualStrings("x/keys", indexHead(try dagjson.decode(a, "{\"config\":{\"messagebox\":{\"index\":\"x/keys\"}}}")));
+    try testing.expectEqualStrings("onboard/key", hostedBase(try dagjson.decode(a, "{\"kind\":\"app\"}")));
+    try testing.expectEqualStrings("x/keys", hostedBase(try dagjson.decode(a, "{\"config\":{\"messagebox\":{\"hosted\":\"x/keys\"}}}")));
+    try testing.expectEqualStrings("onboard/key", hostedBase(try dagjson.decode(a, "{\"config\":{\"messagebox\":{\"hosted\":\"\"}}}")));
+    // The old head config is not read.
+    try testing.expectEqualStrings("onboard/key", hostedBase(try dagjson.decode(a, "{\"config\":{\"messagebox\":{\"index\":\"onboard/index\"}}}")));
+    try testing.expectEqualStrings("onboard/key/" ++ alice_hex, try hostedName(a, DEFAULT_HOSTED, alice));
+    const row = Placed{ .place = .null, .cid = try cbor.cidOfValue(a, cbor.string("a key fact")), .record = .null };
+    try testing.expect(isHostedRow(row, alice, self));
+    try testing.expect(!isHostedRow(null, alice, self));
+    try testing.expect(!isHostedRow(row, self, self));
 }
 
 test "send: a JSON message read; its in fact; its answer echoes the client's messageId" {
@@ -1255,12 +1268,11 @@ test "hostedAnswer: every recipient hosted, else the whole send refused naming t
     const alice = sk.unhex(a, alice_hex).?;
     const bob = sk.unhex(a, bob_hex).?;
     const self = sk.unhex(a, self_hex).?;
-    const idx = try testIndex(a, &.{alice_hex});
-    try testing.expect((try hostedAnswer(a, idx, &.{alice}, self)).get("pass") != null);
-    const one = (try hostedAnswer(a, idx, &.{bob}, self)).get("reject").?;
+    try testing.expect((try hostedAnswer(a, &.{alice}, &.{true})).get("pass") != null);
+    const one = (try hostedAnswer(a, &.{bob}, &.{false})).get("reject").?;
     try testing.expectEqualStrings("ERR_ACCOUNT_REQUIRED", Value.str(one.get("code")).?);
     try testing.expectEqualStrings("No mailbox for that recipient here.", Value.str(one.get("reason")).?);
-    const some = (try hostedAnswer(a, idx, &.{ alice, bob, self }, self)).get("reject").?;
+    const some = (try hostedAnswer(a, &.{ alice, bob, self }, &.{ true, false, false })).get("reject").?;
     try testing.expectEqual(@as(i128, 403), Value.intOf(some.get("status")).?);
     try testing.expectEqualStrings("No mailbox here for: " ++ bob_hex ++ ", " ++ self_hex ++ ".", Value.str(some.get("reason")).?);
 }
@@ -1349,7 +1361,8 @@ test "the manifest: the rows, nothing the kernel does not take" {
     }
     try testing.expectEqualStrings("messagebox", Value.str(m.get("name")).?);
     try testing.expectEqualStrings("bin/messagebox.wasm", Value.str(m.get("programs").?.get("messagebox")).?);
-    try testing.expectEqualStrings(DEFAULT_INDEX, indexHead(m));
+    try testing.expectEqualStrings(DEFAULT_HOSTED, hostedBase(m));
+    try testing.expect(m.get("config").?.get(NAME).?.get("index") == null);
     const rows = m.get("routes").?.array;
     // kind, path, role, handler, checks (joined by a space).
     const want = [_][5][]const u8{

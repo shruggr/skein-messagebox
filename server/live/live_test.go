@@ -86,9 +86,9 @@ func TestNamespaces(t *testing.T) {
 // The push from the facts: in index order, the payload exactly, the body as the app's own list
 // gives it once both are parsed; a socket of the same key on another instance gets nothing.
 func TestPushFromFacts(t *testing.T) {
-	v := newEnv(t, opts{handles: []string{handle, "other"}})
+	v := newEnv(t, opts{hosted: true, handles: []string{handle, "other"}})
 	a, b := v.person(), v.person()
-	v.seed(handle, b)
+	v.register(handle, b)
 	listener := v.dial(b, nsPath(handle))
 	listener.emit("joinRoom", room(b, "inbox"))
 	listener.wait("joinedRoom", nil)
@@ -174,9 +174,9 @@ func parseDagJSON(t *testing.T, s string) datamodel.Node {
 
 // Another key's room is refused and nothing of it is pushed.
 func TestJoinOther(t *testing.T) {
-	v := newEnv(t, opts{})
+	v := newEnv(t, opts{hosted: true})
 	a, b := v.person(), v.person()
-	v.seed(handle, a, b)
+	v.register(handle, a, b)
 	spy := v.dial(b, nsPath(handle))
 	spy.emit("joinRoom", room(a, "inbox"))
 	f := spy.wait("joinFailed", nil)[0].(map[string]any)
@@ -205,9 +205,9 @@ func TestJoinOther(t *testing.T) {
 
 // A socket sendMessage gets the error ack; nothing enters the instance.
 func TestSendRefused(t *testing.T) {
-	v := newEnv(t, opts{})
+	v := newEnv(t, opts{hosted: true})
 	a, b := v.person(), v.person()
-	v.seed(handle, b)
+	v.register(handle, b)
 	s := v.dial(a, nsPath(handle))
 	s.emit("joinRoom", room(a, "inbox"))
 	s.wait("joinedRoom", nil)
@@ -230,9 +230,9 @@ func TestSendRefused(t *testing.T) {
 // The marker starts at the room's latest event when it is joined: a message before the join is not
 // pushed, one after is.
 func TestMarkerAtJoin(t *testing.T) {
-	v := newEnv(t, opts{})
+	v := newEnv(t, opts{hosted: true})
 	a, b := v.person(), v.person()
-	v.seed(handle, b)
+	v.register(handle, b)
 	v.sendJSON(a, b, "inbox", "before")
 	s := v.dial(b, nsPath(handle))
 	s.emit("joinRoom", room(b, "inbox"))
@@ -250,7 +250,7 @@ func TestMarkerAtJoin(t *testing.T) {
 // pushed until the `failed` notice comes.
 func TestFailedNotice(t *testing.T) {
 	var drop atomic.Bool
-	v := newEnv(t, opts{notices: func(s *Service) func(string, []pool.Notice) {
+	v := newEnv(t, opts{hosted: true, notices: func(s *Service) func(string, []pool.Notice) {
 		return func(h string, ns []pool.Notice) {
 			if drop.Load() {
 				var keep []pool.Notice
@@ -265,7 +265,7 @@ func TestFailedNotice(t *testing.T) {
 		}
 	}})
 	a, b := v.person(), v.person()
-	v.seed(handle, b)
+	v.register(handle, b)
 	s := v.dial(b, nsPath(handle))
 	s.emit("joinRoom", room(b, "inbox"))
 	s.wait("joinedRoom", nil)
@@ -283,9 +283,9 @@ func TestFailedNotice(t *testing.T) {
 
 // A room is followed while a socket has it joined: leave and disconnect end the follower.
 func TestUnfollow(t *testing.T) {
-	v := newEnv(t, opts{})
+	v := newEnv(t, opts{hosted: true})
 	a, b := v.person(), v.person()
-	v.seed(handle, b)
+	v.register(handle, b)
 	followers := func() int {
 		v.svc.mu.Lock()
 		defer v.svc.mu.Unlock()
@@ -330,9 +330,9 @@ func TestUnfollow(t *testing.T) {
 
 // Close: every socket closed, no follower woken after it.
 func TestStop(t *testing.T) {
-	v := newEnv(t, opts{})
+	v := newEnv(t, opts{hosted: true})
 	a, b := v.person(), v.person()
-	v.seed(handle, b)
+	v.register(handle, b)
 	s := v.dial(b, nsPath(handle))
 	s.emit("joinRoom", room(b, "inbox"))
 	s.wait("joinedRoom", nil)

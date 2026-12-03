@@ -2,7 +2,7 @@
 
 The hosted BRC-33 / BRC-231 messagebox for a [skein](https://github.com/shruggr/skein) instance on
 skein `next`: one instance keeps a messagebox for every key it hosts. In a host instance the hosted keys
-are the registered handles (skein-onboard records each in `onboard/index`), and a handle's messagebox URL
+are the registered handles (skein-onboard emits a fact `onboard/key/<key hex>` for each), and a handle's messagebox URL
 is the instance's own URL plus `/messagebox` (`https://accounts.1sat.app/messagebox`). Version **0.3.0**.
 
 LOCAL ONLY on `next`: the SDK is a path dependency (`../wt-skein-sdk-next`, skein-sdk's `next` worktree).
@@ -58,7 +58,7 @@ kernel checks the signature, and the signer's key is the caller.
 | `GET /messagebox/devices` | read, `user` | `devices` | the caller's live registrations, the most recently updated first (`limit` ≤ 100, `offset`) |
 
 - **`hosted`** (the check, before anything is logged): the request's message is read (any 400 `send` would
-  give is given here), and every recipient must be a key of the configured index's record and not this
+  give is given here), and every recipient must be HOSTED here (below: one backward step each) and not this
   instance's own; else 403 `ERR_ACCOUNT_REQUIRED` and the WHOLE send is refused (one recipient: "No mailbox
   for that recipient here."; several: "No mailbox here for: <hex>, …").
 - A send names `recipient` (a key) or `recipients` (a list; `recipient` may be a list too), 1 to 100,
@@ -71,7 +71,7 @@ kernel checks the signature, and the signer's key is the caller.
   `ERR_DELIVERY_BLOCKED` "Blocked recipients: <hex>, …" (the standard's text; a check's refusal carries no
   `blockedRecipients` array, and no stock client reads one). Nothing is logged.
 - **`member`** (the check of the rows that manage a hosted key's own mailbox, `permissions/set` and the
-  device rows): the CALLER is hosted here; else 403 `ERR_ACCOUNT_REQUIRED`, nothing logged. The reads
+  device rows): the CALLER is hosted here (the same read); else 403 `ERR_ACCOUNT_REQUIRED`, nothing logged. The reads
   stay open to any signed key (a sender must be able to ask for a quote).
 - `send` trusts its row's checks: a root who routes to `send` without them hosts everyone and lets anyone
   through. A block set between a send's check and its step lets that one send through; the standard
@@ -140,7 +140,8 @@ Payments are a later package: a step cannot take a payment yet (it has no wallet
 - **No 10-satoshi default for `notifications`.** The standard charges 10 satoshis to send to a key's
   `notifications` box when the key set no permission for it; here a box with no permission costs 0, every
   box. A key blocks with -1.
-- **Hosted keys only.** The standard hosts every key; here a send to a key not hosted is 403
+- **Hosted keys only.** The standard hosts every key; here a key is hosted once it registered through the
+  onboard app beside the messagebox (Configuration), and a send to a key not hosted is 403
   `ERR_ACCOUNT_REQUIRED` (a batch naming one is refused whole), and only a hosted key may set permissions
   or (un)register devices (the reads are open).
 - **Devices as the Go server has them.** The two standard servers differ: the TypeScript one gives a token
@@ -150,8 +151,14 @@ Payments are a later package: a step cannot take a payment yet (it has no wallet
 
 ## Configuration
 
-`config.messagebox.index` in `etc/app.json`: the head whose record's `keys` map (`{<key, hex>: …}`) lists
-the hosted keys (default `onboard/index`).
+`config.messagebox.hosted` in `etc/app.json`: a fact-name base (default `onboard/key`). A key is HOSTED here
+when `events {name: "<base>/<key hex>", latest: true}` has a row: the registration app installed in the same
+instance has a fact for it. skein-onboard emits `onboard/key/<key hex>` (`{handle, subject, at, request}`) in
+the FIRST step of a key's first accepted registration, so a key is hosted from that registration's commit,
+before (and whether or not) its handle certificate is ever issued; no fact un-hosts a key. Only the onboard app
+can emit under `onboard/`, and its registration checks that the key itself signed it. The record's fields are
+not read: one row means hosted. This instance's own key is never hosted. (The old `index`, a head, is no longer
+read; root cannot emit an app's facts, so hosting cannot be seeded by root.)
 
 ## Build
 
@@ -168,7 +175,10 @@ zig build dist   zig-out/dist/messagebox/: etc/app.json and bin/messagebox.wasm,
 
 `image/` is an instance's image: the default image's rows (`etc/routes.json`, `etc/config.json`, copied
 from skein `images/default`) and `etc/apps.json` installing `../zig-out/dist/messagebox`. A messagebox
-needs no chain node.
+needs no chain node. It installs the messagebox ALONE, so an instance made from it hosts NOBODY: a key is
+hosted only through a registration app beside it (skein-onboard), and the onboard app needs its own
+per-deployment `config.onboard` (at least `messagebox`). An image with both apps is the tests' (below) and the
+accounts host's.
 
 ```
 zig build dist
@@ -177,12 +187,13 @@ skein run -home ~/.skein-mb &                       # listens on 127.0.0.1:8080
 skein create -home ~/.skein-mb accounts "$PWD/image"
 ```
 
-The instance answers at `http://accounts.localhost:8080/messagebox/…` (or `/@accounts/messagebox/…`). The
-first signed `POST /kernel/claim` takes root; until skein-onboard runs on `next`, root seeds the hosted
-keys itself: `POST /kernel/objects` `{records: [{cid, bytes}]}` with the record `{kind: "onboard-index",
-handles: {}, keys: {<hex>: <handle>}}`, then `POST /kernel/head` `{name: "onboard/index", tree: <cid>}`.
-skein's `gohost/slice` `TestMessagebox` and `gohost/cmd/skein` `TestBinaryMessagebox` do exactly that and
-run the stock `@bsv/message-box-client` and 1sat-sdk's relay against it (`SKEIN_MESSAGEBOX_DIR`,
+The instance answers at `http://accounts.localhost:8080/messagebox/…` (or `/@accounts/messagebox/…`).
+skein's `gohost/slice` `TestMessagebox` and `gohost/cmd/skein` `TestBinaryMessagebox` make an instance from an
+image installing skein-onboard (`SKEIN_ONBOARD_DIR`'s `zig-out/dist/onboard`, its `config.onboard` written for
+the test) and this app, register each key that must be hosted with a signed `POST /onboard/register`
+(`{username, identityKey, signature}`, the key's own signature under `[2, "skein register"]`; with no
+certifier it answers 202 after the answer wait, which the tests set to 200 ms), and run the stock
+`@bsv/message-box-client` and 1sat-sdk's relay against it (`SKEIN_MESSAGEBOX_DIR`, `SKEIN_ONBOARD_DIR`,
 `SKEIN_NODE_MODULES`, `SKEIN_1SAT_SDK_DIR`). `TestBinaryMessageboxAPI` runs the rest of the API the same way
 (paging, permissions and quotes, batch sends, device rows; `testdata/messagebox-api.mjs`).
 
@@ -223,4 +234,10 @@ name over TLS (a TLS proxy in front of the binary). `server/go.mod` takes gohost
 `../../wt-skein-next/gohost` (skein `next` is not published).
 
 Tests (in `server/`): `go test ./...`; `TestBinaryLive` runs the built binary with the stock clients
-(`SKEIN_NODE_MODULES`; `SKEIN_1SAT_SDK_DIR` adds 1sat-sdk's relay and its own client install).
+(`SKEIN_NODE_MODULES`; `SKEIN_1SAT_SDK_DIR` adds 1sat-sdk's relay and its own client install). Every test that
+sends needs a hosted key, so it registers its keys through skein-onboard: `SKEIN_ONBOARD_DIR` names a
+skein-onboard folder (`etc/app.json`, `bin/onboard.wasm`, `zig-out/dist/onboard`). Unset: those tests are
+SKIPPED, naming it — `TestBinaryLive` and seven of the `live` package's (TestPushFromFacts, TestJoinOther,
+TestSendRefused, TestMarkerAtJoin, TestFailedNotice, TestUnfollow, TestStop), so a plain `go test ./...` with
+nothing set no longer runs them; set but unusable: FAILED. TestJoinRule, TestNamespaces, TestBodyText and
+TestCommands send nothing and always run.

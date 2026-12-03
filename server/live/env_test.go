@@ -1,7 +1,9 @@
 package live
 
 // The test environment: an in-process gohost host (node-less) with the messagebox app's own image
-// (this repository's image/, after `zig build dist`), the live service beside its front on one
+// (this repository's image/, after `zig build dist`) — or, for a test that sends (opts.hosted), an image
+// installing skein-onboard beside it (SKEIN_ONBOARD_DIR: unset → the test is SKIPPED naming it; set but
+// unusable → FAILED), whose keys are hosted by registering through the onboard app (MB2) — the live service beside its front on one
 // httptest server; go-sdk's authhttp client for the signed HTTP requests (at the instance's own host
 // name, dialing the server whatever the name says); Go socket clients that speak the stock client's
 // protocol (the zishang520 Socket.IO client, a go-sdk auth.Peer over livesocket's Transport, as
@@ -12,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -66,11 +69,19 @@ type opts struct {
 	// notices wraps the service's hook (nil: the service's own).
 	notices func(s *Service) func(string, []pool.Notice)
 	handles []string // instances to make (default: handle)
+	// hosted: the instances install skein-onboard beside the messagebox, so keys can be hosted
+	// (`register`); the answer wait is 200 ms (a registration with no certifier answers 202 when it ends).
+	hosted bool
 }
 
 func newEnv(t *testing.T, o opts) *env {
 	t.Helper()
 	img := imageDir(t)
+	var wait time.Duration
+	if o.hosted {
+		img = hostedImage(t, onboardApp(t), filepath.Join(filepath.Dir(img), "zig-out", "dist", "messagebox"))
+		wait = 200 * time.Millisecond
+	}
 	home, err := os.MkdirTemp(tmpRoot(t), "live-")
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +93,7 @@ func newEnv(t *testing.T, o opts) *env {
 	if o.notices != nil {
 		hook = o.notices(svc)
 	}
-	h, err := host.Start(context.Background(), host.Config{Home: home, Notices: hook, Log: log})
+	h, err := host.Start(context.Background(), host.Config{Home: home, Notices: hook, Log: log, AnswerWait: wait})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,21 +214,134 @@ func blockCid(b []byte) cid.Cid {
 	return cid.NewCidV1(cid.DagCBOR, mh)
 }
 
-// seed: root claims instance hd and seeds its onboard/index with the keys hosted (what skein-onboard
-// writes; the messagebox's `hosted` check reads it), through the kernel's own rows — as the M1
-// harness (skein gohost/cmd/skein/testdata/messagebox.mjs) does.
-func (v *env) seed(hd string, hosted ...*person) {
+// register: each person registers a handle (h0, h1, …) through the skein-onboard app of instance hd —
+// a signed POST /onboard/register {username, identityKey, signature}, the signature the person's own
+// under [2, "skein register"], key ID the handle, counterparty anyone, over "register <h>@localhost" —
+// all at once; no certifier runs, so each answers 202 once the answer wait ends. The onboard app's fact
+// onboard/key/<hex> is what the messagebox's `hosted` reads.
+func (v *env) register(hd string, hosted ...*person) {
 	v.t.Helper()
-	root := v.person()
-	keys := map[string]any{}
-	for i, p := range hosted {
-		keys[p.hex] = "h" + string(rune('0'+i))
+	type result struct {
+		status int
+		body   []byte
+		err    error
 	}
-	bytes := dagcbor.MustEncode(map[string]any{"kind": "onboard-index", "handles": map[string]any{}, "keys": keys})
-	c := blockCid(bytes)
-	v.postCbor(root, hd, "/kernel/claim", map[string]any{})
-	v.postCbor(root, hd, "/kernel/objects", map[string]any{"records": []any{map[string]any{"cid": c, "bytes": bytes}}})
-	v.postCbor(root, hd, "/kernel/head", map[string]any{"name": "onboard/index", "tree": c})
+	res := make([]result, len(hosted))
+	var wg sync.WaitGroup
+	for i, p := range hosted {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("h%d", i)
+			sig, err := p.w.CreateSignature(context.Background(), wallet.CreateSignatureArgs{
+				EncryptionArgs: wallet.EncryptionArgs{
+					ProtocolID:   wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein register"},
+					KeyID:        name,
+					Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone},
+				},
+				Data: []byte("register " + name + "@localhost"),
+			}, "")
+			if err != nil {
+				res[i].err = err
+				return
+			}
+			der, err := sig.Signature.ToDER()
+			if err != nil {
+				res[i].err = err
+				return
+			}
+			body, _ := json.Marshal(map[string]any{"username": name, "identityKey": p.hex, "signature": hex.EncodeToString(der)})
+			resp, err := p.af.Fetch(context.Background(), v.url(hd, "/onboard/register"), &authhttp.SimplifiedFetchRequestOptions{
+				Method: "POST", Headers: map[string]string{"content-type": "application/json"}, Body: body})
+			if err != nil {
+				res[i].err = err
+				return
+			}
+			defer resp.Body.Close()
+			res[i].status = resp.StatusCode
+			res[i].body, _ = io.ReadAll(resp.Body)
+		}()
+	}
+	wg.Wait()
+	for i, r := range res {
+		if r.err != nil {
+			v.t.Fatalf("register h%d: %v", i, r.err)
+		}
+		var m map[string]any
+		if r.status != 202 || json.Unmarshal(r.body, &m) != nil || m["status"] != "accepted" {
+			v.t.Fatalf("register h%d: %d %s (want 202 accepted)", i, r.status, r.body)
+		}
+	}
+}
+
+// onboardEnv: the skein-onboard folder the tests that send register their keys through.
+const onboardEnv = "SKEIN_ONBOARD_DIR"
+
+// onboardApp: a copy of SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its config.onboard written for the
+// test (next has no install-time config) — or skip (unset) / fail (unusable). gohost's own test helper
+// (internal/apptest) cannot be imported from this module.
+func onboardApp(t *testing.T) string {
+	t.Helper()
+	dir := os.Getenv(onboardEnv)
+	if dir == "" {
+		t.Skipf("%s is not set: set it to a skein-onboard folder (etc/app.json, bin/onboard.wasm, zig-out/dist/onboard) to run this test (its keys are hosted by registering through the onboard app)", onboardEnv)
+	}
+	for _, f := range []string{"etc/app.json", "bin/onboard.wasm", "zig-out/dist/onboard/etc/app.json"} {
+		if info, err := os.Stat(filepath.Join(dir, f)); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("%s=%s: %s is not a file there (%v)", onboardEnv, dir, f, err)
+		}
+	}
+	app := filepath.Join(t.TempDir(), "onboard")
+	if err := os.CopyFS(app, os.DirFS(filepath.Join(dir, "zig-out", "dist", "onboard"))); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(app, "etc", "app.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	// Without `messagebox` every registration is 503 ERR_NO_MESSAGEBOX.
+	m["config"] = map[string]any{"onboard": map[string]any{"domain": "localhost", "origin": "http://accounts.localhost",
+		"messagebox": "http://accounts.localhost/messagebox"}}
+	if b, err = json.MarshalIndent(m, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+// hostedImage: this repository's image rows (image/etc/routes.json and config.json, skein's default)
+// with apps.json installing skein-onboard and the messagebox.
+func hostedImage(t *testing.T, onboard, messagebox string) string {
+	t.Helper()
+	src := imageDir(t)
+	dir := filepath.Join(t.TempDir(), "image")
+	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"routes.json", "config.json"} {
+		b, err := os.ReadFile(filepath.Join(src, "etc", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "etc", f), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"install": []string{onboard, messagebox}})
+	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // sendJSON: the stock client's send (BRC-33 JSON); body is the message's body as JSON gives it.

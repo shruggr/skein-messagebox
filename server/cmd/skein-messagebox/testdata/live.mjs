@@ -12,8 +12,8 @@
 //
 // 0. The path-named origin: a stock HTTP send to <it>/messagebox fails (its handshake names no
 //    instance); recorded.
-// 1. Root claims the instance and seeds onboard/index with the listeners' keys (as skein's
-//    gohost/cmd/skein/testdata/messagebox.mjs does).
+// 1. The listeners register through the skein-onboard app installed beside the messagebox (as skein's
+//    gohost/cmd/skein/testdata/messagebox.mjs does): 202 each, the key then hosted.
 // 2. Once per stock-client install (the node_modules given; with a 1sat-sdk checkout also its
 //    packages/actions install): B listens on `inbox` (waits for joinedRoom); C asks to join B's room
 //    over its own socket (joinFailed ERR_WEBSOCKET_ROOM_NOT_OWNED) and spies on B's room event;
@@ -65,10 +65,7 @@ function versionOf (entry, name) {
 
 const req = createRequire(join(modules, '_.js'))
 const sdkPath = req.resolve('@bsv/sdk')
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(sdkPath)
-const dagCbor = await import(req.resolve('@ipld/dag-cbor'))
-const { CID } = await import(req.resolve('multiformats/cid'))
-const { sha256 } = await import(req.resolve('multiformats/hashes/sha2'))
+const { AuthFetch, ProtoWallet, PrivateKey, Utils } = await import(sdkPath)
 
 const keyHex = (k) => k.toPublicKey().toString()
 
@@ -78,21 +75,23 @@ const people = installs.map(() => ({ a: PrivateKey.fromRandom(), b: PrivateKey.f
 
 const out = { runs: [], pathForm: null }
 
-// 1. Seed: the listeners are hosted.
-{
-  const keys = Object.fromEntries(people.map((p, i) => [keyHex(p.b), `h${i}`]))
-  const bytes = dagCbor.encode({ kind: 'onboard-index', handles: {}, keys })
-  const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes))
-  const af = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
-  const post = async (path, body) => {
-    const r = await af.fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/cbor' }, body: dagCbor.encode(body) })
-    const b = Buffer.from(await r.arrayBuffer())
-    expect(r.status === 200, `${path}: ${r.status} ${b.toString()}`)
-  }
-  await post('/kernel/claim', {})
-  await post('/kernel/objects', { records: [{ cid, bytes }] })
-  await post('/kernel/head', { name: 'onboard/index', tree: cid })
-}
+// 1. The listeners are hosted: each registers a handle through the skein-onboard app installed in the
+//    same instance (a signed POST /onboard/register, its own signature under [2, "skein register"]); no
+//    certifier runs, so each answers 202 once the answer wait ends (all at once).
+await Promise.all(people.map(async (p, i) => {
+  const w = new ProtoWallet(p.b)
+  const handle = `h${i}`
+  const { signature } = await w.createSignature({
+    protocolID: [2, 'skein register'], keyID: handle, counterparty: 'anyone',
+    data: Utils.toArray(`register ${handle}@localhost`, 'utf8')
+  })
+  const r = await new AuthFetch(w).fetch(`${origin}/onboard/register`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: handle, identityKey: keyHex(p.b), signature: Utils.toHex(signature) })
+  })
+  const text = await r.text()
+  expect(r.status === 202 && JSON.parse(text).status === 'accepted', `register ${handle}: ${r.status} ${text}`)
+}))
 
 // The relay, as it is in the checkout.
 let relay = null
