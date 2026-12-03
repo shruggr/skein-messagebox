@@ -17,6 +17,7 @@ box may hold a space or a `/`; a fact's name may not), and the record carries th
 |---|---|---|
 | `messagebox/in/<recipient hex>/<box hex>` | one per accepted send | `{recipient, box, sender, body: <CID of the body's dag-cbor block>, json?: true, nonce?, subject?, at, request: <CID of the signed request record>}` |
 | `messagebox/ack/<recipient hex>/<box hex>` | one per box an acknowledgment acknowledged something in | `{recipient, box, floor, above, acked, at, request}` |
+| `messagebox/perm/<recipient hex>/<box hex>/<sender hex \| all>` | one per permission set (`all`: box-wide) | `{recipient, box, sender: <33 bytes> \| null, fee: -1 \| 0, created: <the name's first set's at>, at, request}` |
 
 - A message's id is its `in` fact's CID.
 - `floor` is the place (`{s, i, thread}`, as the kernel's `events` answers one) of the NEWEST message such
@@ -26,23 +27,40 @@ box may hold a space or a `/`; a fact's name may not), and the record carries th
   `above` of the box's latest `ack` fact: one backward step in the index and the unacknowledged backlog,
   however long the box's history.
 - Nothing is deleted: an acknowledged message stops being listed.
+- A permission now is its name's latest `perm` fact (one backward step). A send's fee is the sender's own
+  permission, else the box-wide one, else 0.
+- Listing a key's permissions reads that key's own history of them: the kernel reads a name prefix whole
+  (every fact under it, then the last per name), and only the key's own signed requests write under its
+  prefix. Its cost is the number of times the key set a permission, not anyone else's activity.
 
 ## Rows
 
-One program, `bin/messagebox.wasm`; three rows in `etc/app.json`. Every request is signed (BRC-104); the
+One program, `bin/messagebox.wasm`; the rows in `etc/app.json`. Every request is signed (BRC-104); the
 kernel checks the signature, and the signer's key is the caller.
 
 | row | kind, role | runs | what happens |
 |---|---|---|---|
-| `POST /messagebox/sendMessage` | request, `user`, check `messagebox.hosted` | step `send` | the body's block put, one `in` fact emitted; answered with its CID |
+| `POST /messagebox/sendMessage` | request, `user`, checks `messagebox.hosted`, `messagebox.allowed` | step `send` | the body's block put, one `in` fact emitted; answered with its CID |
 | `POST /messagebox/acknowledgeMessage` | request, `user` | step `acknowledge` | each id looked up; the caller's own `in` facts, grouped by box; one `ack` fact per box |
 | `POST /messagebox/listMessages` | read, `user` | `list` | a page of the caller's box from the event index; nothing written |
+| `POST /messagebox/permissions/set` | request, `user`, check `messagebox.member` | step `setPermission` | one `perm` fact |
+| `GET /messagebox/permissions/get` | read, `user` | `getPermission` | the caller's permission for `messageBox` and `sender?` (exactly that one, or null) |
+| `GET /messagebox/permissions/list` | read, `user` | `listPermissions` | the caller's permissions (`messageBox?`, `limit` ≤ 100, `offset`, `createdAtOrder`), `totalCount` |
+| `GET /messagebox/permissions/quote` | read, `user` | `quote` | the fee per `recipient` (one or up to 100) for `messageBox`; delivery fee 0 |
 
 - **`hosted`** (the check, before anything is logged): the request's message is read (any 400 `send` would
   give is given here), and the recipient must be a key of the configured index's record and not this
   instance's own; else 403 `ERR_ACCOUNT_REQUIRED`. A check's refusal is written by the host as JSON
   `{status: "error", code, description}`, for a BRC-231 request too.
-- `send` trusts its row's check: a root who routes to `send` without it hosts everyone.
+- **`allowed`** (the send's second check): no recipient's fee for the sender and box is -1; else 403
+  `ERR_DELIVERY_BLOCKED` "Blocked recipients: <hex>, …" (the standard's text; a check's refusal carries no
+  `blockedRecipients` array, and no stock client reads one). Nothing is logged.
+- **`member`** (the check of the rows that manage a hosted key's own mailbox, `permissions/set` and the
+  device rows): the CALLER is hosted here; else 403 `ERR_ACCOUNT_REQUIRED`, nothing logged. The reads
+  stay open to any signed key (a sender must be able to ask for a quote).
+- `send` trusts its row's checks: a root who routes to `send` without them hosts everyone and lets anyone
+  through. A block set between a send's check and its step lets that one send through; the standard
+  server has the same window (it reads fees before its store transaction).
 - The acknowledgment's lookup decides which box an id is in; the box's event index decides whether it is
   one of the box's messages. An id that is not, or is acknowledged already, does nothing; when nothing
   was newly acknowledged the answer is 400 `ERR_INVALID_ACKNOWLEDGMENT`.
@@ -70,6 +88,35 @@ As BRC-33 (JSON) or, for an `application/cbor` request, BRC-231 (dag-cbor):
   A page reads one backward step (the ack) and `offset + limit + 1 + |above|` index rows after the floor:
   its cost follows the page, not the box's history. With `messageId`, the box's backlog is read.
 - `acknowledgeMessage` — `{status: "success"}`; 400 `ERR_INVALID_MESSAGE_ID`, `ERR_INVALID_ACKNOWLEDGMENT`.
+- `permissions/set` — body `{messageBox, recipientFee, sender?}` → `{status: "success", description}` (the
+  standard's texts: "Messages from <sender> to <box> are now blocked." …); 400 `ERR_INVALID_REQUEST`,
+  `ERR_INVALID_PUBLIC_KEY`, `ERR_INVALID_FEE_VALUE`, `ERR_INVALID_MESSAGE_BOX`.
+- `permissions/get` — `?messageBox=&sender=` → `{status: "success", description, permission: {sender:
+  <hex> | null, messageBox, recipientFee, status: "blocked" | "always_allow", createdAt, updatedAt} | null}`.
+- `permissions/list` — `{status: "success", permissions: [{sender, messageBox, recipientFee, createdAt,
+  updatedAt}], totalCount}`, ordered by box, the box-wide one first, then the sender.
+- `permissions/quote` — one recipient `{status: "success", description, quote: {deliveryFee: 0,
+  recipientFee}}`; several `{status: "success", description, quotesByRecipient: [{recipient, messageBox,
+  deliveryFee, recipientFee, status}], blockedRecipients, totals: {deliveryFees, recipientFees,
+  totalForPayableRecipients}}`; 400 `ERR_MISSING_PARAMETERS`, `ERR_INVALID_MESSAGE_BOX`,
+  `ERR_TOO_MANY_RECIPIENTS`, `ERR_INVALID_PUBLIC_KEY`, `ERR_DUPLICATE_RECIPIENT`. Any key is quoted, hosted
+  here or not.
+- The permission routes have no BRC-231 form in the standard; they answer JSON (a body sent as
+  `application/cbor` is read and answered in dag-cbor with the same keys).
+
+## What differs from the standard MessageBox server, and why
+
+Payments are a later package: a step cannot take a payment yet (it has no wallet call to internalize one).
+
+- **No positive fee.** `permissions/set` refuses `recipientFee > 0` with 400 `ERR_INVALID_FEE_VALUE`, "This
+  host does not take payments yet: recipientFee must be -1 (blocked) or 0 (always allowed)." The stock
+  client pays a positive fee by broadcasting a transaction BEFORE the server sees the send; a host that
+  could only refuse the send would make the sender pay for nothing. So no quote or send ever sees one.
+- **No 10-satoshi default for `notifications`.** The standard charges 10 satoshis to send to a key's
+  `notifications` box when the key set no permission for it; here a box with no permission costs 0, every
+  box. A key blocks with -1.
+- **Hosted keys only.** The standard hosts every key; here a send to a key not hosted is 403
+  `ERR_ACCOUNT_REQUIRED`, and only a hosted key may set permissions (the reads are open).
 
 ## Configuration
 

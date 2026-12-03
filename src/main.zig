@@ -4,9 +4,13 @@
 //!
 //! The rows (etc/app.json; every request signed, the kernel checks the signature, `caller` the key):
 //!
-//!   POST /messagebox/sendMessage         request, role user, check messagebox.hosted → step send
+//!   POST /messagebox/sendMessage         request, role user, checks messagebox.hosted, messagebox.allowed → step send
 //!   POST /messagebox/acknowledgeMessage  request, role user → step acknowledge
-//!   POST /messagebox/listMessages        read, role user → list
+//!   POST /messagebox/listMessages        read, role user → list (a page)
+//!   POST /messagebox/permissions/set     request, role user, check messagebox.member → step setPermission
+//!   GET  /messagebox/permissions/get     read, role user → getPermission       (permissions.zig)
+//!   GET  /messagebox/permissions/list    read, role user → listPermissions
+//!   GET  /messagebox/permissions/quote   read, role user → quote
 //!
 //! The facts (`<box hex>` = the box's UTF-8 bytes in lower-case hex, so any box text makes one
 //! segment of a name):
@@ -17,6 +21,8 @@
 //!                                             its CID is the message id
 //!   messagebox/ack/<recipient hex>/<box hex>  one per box an acknowledgment acknowledged something
 //!                                             in: {recipient, box, floor, above, acked, at, request}
+//!   messagebox/perm/<recipient hex>/<box hex>/<sender hex | all>
+//!                                             one per permission set (permissions.zig)
 //!
 //! `floor` is the place ({s, i, thread}, as the kernel's `events` answers one) of the NEWEST message
 //! such that it and every message before it in the box are acknowledged, null when there is none;
@@ -35,6 +41,7 @@ const sk = @import("sk");
 const app = @import("app");
 const check = @import("check");
 const dagjson = @import("dagjson");
+const permissions = @import("permissions.zig");
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -50,12 +57,18 @@ pub fn main() u8 {
 
 fn run(a: Allocator) !void {
     const in = try sk.input(a);
-    const f = route(in) orelse return sk.report("the messagebox app runs send and acknowledge as request steps, hosted as a check, list as a read row's handler");
+    const f = route(in) orelse return sk.report("the messagebox app runs send, acknowledge and setPermission as request steps; hosted, allowed and member as checks; list, getPermission, listPermissions and quote as read rows' handlers");
     switch (f) {
         .send => return sk.answer(a, try (try send(a, in, in.get("args").?)).value(a)),
         .acknowledge => return sk.answer(a, try (try acknowledge(a, in, in.get("args").?)).value(a)),
+        .setPermission => return sk.answer(a, try (try permissions.set(a, in, in.get("args").?)).value(a)),
         .hosted => return sk.answer(a, try hosted(a, in, try callArg(a, in))),
+        .allowed => return sk.answer(a, try allowed(a, try callArg(a, in))),
+        .member => return sk.answer(a, try member(a, in, try callArg(a, in))),
         .list => return sk.answer(a, try (try list(a, try callArg(a, in))).value(a)),
+        .getPermission => return sk.answer(a, try (try permissions.get(a, try callArg(a, in))).value(a)),
+        .listPermissions => return sk.answer(a, try (try permissions.list(a, try callArg(a, in))).value(a)),
+        .quote => return sk.answer(a, try (try permissions.quote(a, try callArg(a, in))).value(a)),
     }
 }
 
@@ -64,23 +77,29 @@ fn callArg(a: Allocator, in: Value) !Value {
     return cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch sk.report("the argument is not dag-cbor");
 }
 
-pub const Fn = enum { send, acknowledge, hosted, list };
+pub const Fn = enum { send, acknowledge, setPermission, hosted, allowed, member, list, getPermission, listPermissions, quote };
 
-/// Which function an input is, and only the way the kernel runs it: a step of a request row (send,
-/// acknowledge), a check (hosted), a read row's handler (list). Null: anything else.
+const steps = [_]Fn{ .send, .acknowledge, .setPermission };
+const checks = [_]Fn{ .hosted, .allowed, .member };
+const reads = [_]Fn{ .list, .getPermission, .listPermissions, .quote };
+
+fn named(comptime set: []const Fn, f: []const u8) ?Fn {
+    inline for (set) |x| if (eql(u8, f, @tagName(x))) return x;
+    return null;
+}
+
+/// Which function an input is, and only the way the kernel runs it: a step of a request row, a check,
+/// a read row's handler. Null: anything else.
 pub fn route(in: Value) ?Fn {
     const kind = Value.str(in.get("kind")) orelse return null;
     if (eql(u8, kind, "step")) {
         const args = in.get("args") orelse return null;
-        const f = Value.str(args.get("fn")) orelse return null;
-        if (eql(u8, f, "send")) return .send;
-        if (eql(u8, f, "acknowledge")) return .acknowledge;
-        return null;
+        return named(&steps, Value.str(args.get("fn")) orelse return null);
     }
     if (eql(u8, kind, "call")) {
         const f = Value.str(in.get("fn")) orelse return null;
-        if (check.isCheck(in) and eql(u8, f, "hosted")) return .hosted;
-        if (flag(in, "read") and eql(u8, f, "list")) return .list;
+        if (check.isCheck(in)) return named(&checks, f);
+        if (flag(in, "read")) return named(&reads, f);
     }
     return null;
 }
@@ -162,7 +181,7 @@ pub const Refusal = struct {
     }
 };
 
-fn failure(a: Allocator, is_cbor: bool, status: u64, code: []const u8, description: []const u8) !Resp {
+pub fn failure(a: Allocator, is_cbor: bool, status: u64, code: []const u8, description: []const u8) !Resp {
     var m = cbor.MapBuilder.init(a);
     try m.put("status", cbor.string("error"));
     try m.put("code", cbor.string(code));
@@ -222,7 +241,7 @@ fn plainJson(a: Allocator, j: std.json.Value) !Value {
     };
 }
 
-fn keyOf(a: Allocator, v: ?Value) ?[]const u8 {
+pub fn keyOf(a: Allocator, v: ?Value) ?[]const u8 {
     const x = v orelse return null;
     if (Value.bytesOf(x)) |b| return if (sk.isKey(b)) b else null;
     if (Value.str(x)) |s| {
@@ -334,16 +353,40 @@ pub fn sentAnswer(a: Allocator, msg: Message, id: []const u8, x: Value) !Resp {
 
 // ---------------------------------------------------------------- hosted (the check)
 
+/// The record of the index naming the hosted keys (`config.messagebox.index`'s head), or null.
+fn indexRecord(a: Allocator) !?Value {
+    const idx_head = indexHead(try app.manifestOf(a, NAME));
+    return if (try sk.head(a, idx_head)) |c| try sk.get(a, c) else null;
+}
+
 fn hosted(a: Allocator, in: Value, arg: Value) !Value {
     const msg = switch (try readMessage(a, arg)) {
         .ok => |m| m,
         .refused => |r| return check.reject(a, r.status, r.code, r.description),
     };
-    const idx_head = indexHead(try app.manifestOf(a, NAME));
-    const index: ?Value = if (try sk.head(a, idx_head)) |c| try sk.get(a, c) else null;
-    if (!try isHosted(a, index, msg.recipient, selfKey(in)))
+    if (!try isHosted(a, try indexRecord(a), msg.recipient, selfKey(in)))
         return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", "No mailbox for that recipient here.");
     return check.pass(a, .{});
+}
+
+/// The check of the rows that manage a hosted key's own mailbox (permissions/set, registerDevice,
+/// unregisterDevice): the CALLER is hosted here. A key with no mailbox here has nothing to manage.
+fn member(a: Allocator, in: Value, arg: Value) !Value {
+    const caller = Value.bytesOf(arg.get("caller")) orelse return check.reject(a, 401, "ERR_AUTHENTICATION_REQUIRED", "Authentication required.");
+    if (!try isHosted(a, try indexRecord(a), caller, selfKey(in)))
+        return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", MEMBER_REFUSED);
+    return check.pass(a, .{});
+}
+
+pub const MEMBER_REFUSED = "No mailbox for this key here: only a key hosted here manages its permissions and devices.";
+
+/// The send's second check: no recipient blocked the sender or the box (permissions.zig).
+fn allowed(a: Allocator, arg: Value) !Value {
+    const msg = switch (try readMessage(a, arg)) {
+        .ok => |m| m,
+        .refused => |r| return check.reject(a, r.status, r.code, r.description),
+    };
+    return permissions.allowed(a, &.{msg.recipient}, msg.box, msg.sender);
 }
 
 // ---------------------------------------------------------------- send (a step)
@@ -717,7 +760,7 @@ pub fn listed(a: Allocator, is_cbor: bool, id: []const u8, rec: Value, bytes: []
     return m.value();
 }
 
-fn isoTime(a: Allocator, ms: i128) ![]const u8 {
+pub fn isoTime(a: Allocator, ms: i128) ![]const u8 {
     const secs: u64 = @intCast(@max(0, @divFloor(ms, 1000)));
     const es = std.time.epoch.EpochSeconds{ .secs = secs };
     const day = es.getEpochDay().calculateYearDay();
@@ -792,6 +835,16 @@ test "route: each function only the way the kernel runs it" {
     try testing.expectEqual(Fn.acknowledge, route(try step(a, "acknowledge")).?);
     try testing.expectEqual(Fn.hosted, route(try call(a, "hosted", "check")).?);
     try testing.expectEqual(Fn.list, route(try call(a, "list", "read")).?);
+    try testing.expectEqual(Fn.setPermission, route(try step(a, "setPermission")).?);
+    try testing.expectEqual(Fn.allowed, route(try call(a, "allowed", "check")).?);
+    try testing.expectEqual(Fn.member, route(try call(a, "member", "check")).?);
+    try testing.expectEqual(Fn.getPermission, route(try call(a, "getPermission", "read")).?);
+    try testing.expectEqual(Fn.listPermissions, route(try call(a, "listPermissions", "read")).?);
+    try testing.expectEqual(Fn.quote, route(try call(a, "quote", "read")).?);
+    try testing.expect(route(try step(a, "quote")) == null);
+    try testing.expect(route(try call(a, "setPermission", "read")) == null);
+    try testing.expect(route(try call(a, "member", "read")) == null);
+    try testing.expect(route(try call(a, "quote", "check")) == null);
     try testing.expect(route(try step(a, "list")) == null);
     try testing.expect(route(try step(a, "hosted")) == null);
     try testing.expect(route(try call(a, "hosted", null)) == null);
@@ -1136,7 +1189,7 @@ test "fit: the byte budget counted as the standard counts it" {
     try testing.expectEqual(@as(?usize, 0), fit(&.{}, 1000));
 }
 
-test "the manifest: the three rows, nothing the kernel does not take" {
+test "the manifest: the rows, nothing the kernel does not take" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1152,20 +1205,37 @@ test "the manifest: the three rows, nothing the kernel does not take" {
     try testing.expectEqualStrings("bin/messagebox.wasm", Value.str(m.get("programs").?.get("messagebox")).?);
     try testing.expectEqualStrings(DEFAULT_INDEX, indexHead(m));
     const rows = m.get("routes").?.array;
-    try testing.expectEqual(@as(usize, 3), rows.len);
-    const want = [_][4][]const u8{
-        .{ "request", "/messagebox/sendMessage", "user", "messagebox.send" },
-        .{ "request", "/messagebox/acknowledgeMessage", "user", "messagebox.acknowledge" },
-        .{ "read", "/messagebox/listMessages", "user", "messagebox.list" },
+    // kind, path, role, handler, checks (joined by a space).
+    const want = [_][5][]const u8{
+        .{ "request", "/messagebox/sendMessage", "user", "messagebox.send", "messagebox.hosted messagebox.allowed" },
+        .{ "request", "/messagebox/acknowledgeMessage", "user", "messagebox.acknowledge", "" },
+        .{ "read", "/messagebox/listMessages", "user", "messagebox.list", "" },
+        .{ "request", "/messagebox/permissions/set", "user", "messagebox.setPermission", "messagebox.member" },
+        .{ "read", "/messagebox/permissions/get", "user", "messagebox.getPermission", "" },
+        .{ "read", "/messagebox/permissions/list", "user", "messagebox.listPermissions", "" },
+        .{ "read", "/messagebox/permissions/quote", "user", "messagebox.quote", "" },
     };
+    try testing.expectEqual(want.len, rows.len);
     for (rows, want) |r, w| {
         try testing.expectEqualStrings(w[0], Value.str(r.get("kind")).?);
         try testing.expectEqualStrings(w[1], Value.str(r.get("path")).?);
         try testing.expectEqualStrings(w[2], Value.str(r.get("role")).?);
         try testing.expectEqualStrings(w[3], Value.str(r.get("handler")).?);
+        var cs: std.ArrayList(u8) = .empty;
+        if (r.get("checks")) |x| for (x.array, 0..) |c, i| {
+            if (i > 0) try cs.append(a, ' ');
+            try cs.appendSlice(a, Value.str(c).?);
+        };
+        try testing.expectEqualStrings(w[4], cs.items);
+        // Every function a row names is one the program runs that way.
+        const h = Value.str(r.get("handler")).?["messagebox.".len..];
+        try testing.expect((if (eql(u8, w[0], "read")) named(&reads, h) else named(&steps, h)) != null);
+        if (r.get("checks")) |x| for (x.array) |c| try testing.expect(named(&checks, Value.str(c).?["messagebox.".len..]) != null);
     }
-    try testing.expectEqualStrings("messagebox.hosted", Value.str(rows[0].get("checks").?.array[0]).?);
-    try testing.expectEqual(@as(usize, 1), rows[0].get("checks").?.array.len);
-    try testing.expect(rows[1].get("checks") == null and rows[2].get("checks") == null);
     try testing.expect(std.mem.indexOf(u8, Value.str(m.get("description")).?, "NEWEST") != null);
+}
+
+test {
+    _ = @import("query.zig");
+    _ = @import("permissions.zig");
 }
