@@ -15,7 +15,7 @@ box may hold a space or a `/`; a fact's name may not), and the record carries th
 
 | fact | when | record (the kernel adds `kind: "event"`, `event`, `app: "messagebox"`) |
 |---|---|---|
-| `messagebox/in/<recipient hex>/<box hex>` | one per accepted send | `{recipient, box, sender, body: <CID of the body's dag-cbor block>, json?: true, nonce?, subject?, at, request: <CID of the signed request record>}` |
+| `messagebox/in/<recipient hex>/<box hex>` | one per recipient of an accepted send | `{recipient, box, sender, body: <CID of the body's dag-cbor block>, json?: true, nonce?, subject?, at, request: <CID of the signed request record>}` |
 | `messagebox/ack/<recipient hex>/<box hex>` | one per box an acknowledgment acknowledged something in | `{recipient, box, floor, above, acked, at, request}` |
 | `messagebox/perm/<recipient hex>/<box hex>/<sender hex \| all>` | one per permission set (`all`: box-wide) | `{recipient, box, sender: <33 bytes> \| null, fee: -1 \| 0, created: <the name's first set's at>, at, request}` |
 
@@ -40,7 +40,7 @@ kernel checks the signature, and the signer's key is the caller.
 
 | row | kind, role | runs | what happens |
 |---|---|---|---|
-| `POST /messagebox/sendMessage` | request, `user`, checks `messagebox.hosted`, `messagebox.allowed` | step `send` | the body's block put, one `in` fact emitted; answered with its CID |
+| `POST /messagebox/sendMessage` | request, `user`, checks `messagebox.hosted`, `messagebox.allowed` | step `send` | the body's block put once, one `in` fact per recipient (1 to 100); answered with their CIDs |
 | `POST /messagebox/acknowledgeMessage` | request, `user` | step `acknowledge` | each id looked up; the caller's own `in` facts, grouped by box; one `ack` fact per box |
 | `POST /messagebox/listMessages` | read, `user` | `list` | a page of the caller's box from the event index; nothing written |
 | `POST /messagebox/permissions/set` | request, `user`, check `messagebox.member` | step `setPermission` | one `perm` fact |
@@ -49,8 +49,14 @@ kernel checks the signature, and the signer's key is the caller.
 | `GET /messagebox/permissions/quote` | read, `user` | `quote` | the fee per `recipient` (one or up to 100) for `messageBox`; delivery fee 0 |
 
 - **`hosted`** (the check, before anything is logged): the request's message is read (any 400 `send` would
-  give is given here), and the recipient must be a key of the configured index's record and not this
-  instance's own; else 403 `ERR_ACCOUNT_REQUIRED`. A check's refusal is written by the host as JSON
+  give is given here), and every recipient must be a key of the configured index's record and not this
+  instance's own; else 403 `ERR_ACCOUNT_REQUIRED` and the WHOLE send is refused (one recipient: "No mailbox
+  for that recipient here."; several: "No mailbox here for: <hex>, …").
+- A send names `recipient` (a key) or `recipients` (a list; `recipient` may be a list too), 1 to 100,
+  distinct, each with its `messageId` in the same order when the client sends them (`sendMessageToRecipients`
+  does); 400 `ERR_RECIPIENT_REQUIRED`, `ERR_TOO_MANY_RECIPIENTS`, `ERR_INVALID_RECIPIENT_KEY`,
+  `ERR_DUPLICATE_RECIPIENT`, `ERR_MESSAGEID_COUNT_MISMATCH`, `ERR_INVALID_MESSAGEID`, as the standard. A
+  `messageId` is optional (1sat-sdk's relay sends none). A check's refusal is written by the host as JSON
   `{status: "error", code, description}`, for a BRC-231 request too.
 - **`allowed`** (the send's second check): no recipient's fee for the sender and box is -1; else 403
   `ERR_DELIVERY_BLOCKED` "Blocked recipients: <hex>, …" (the standard's text; a check's refusal carries no
@@ -69,9 +75,11 @@ kernel checks the signature, and the signer's key is the caller.
 
 As BRC-33 (JSON) or, for an `application/cbor` request, BRC-231 (dag-cbor):
 
-- `sendMessage` — JSON `{status: "success", message, results: [{recipient, messageId: <the client's
-  messageId, else the id>}], id}`; CBOR `{status: "success", messageId: <the id>, id}`. The client's
-  `messageId` is echoed, not kept.
+- `sendMessage` — JSON `{status: "success", message: "Your message has been sent to N recipient(s).", results:
+  [{recipient, messageId: <the client's messageId for it, else its id>}], id: <the first id>, ids?: <every
+  id, when several>}`; CBOR, one recipient `{status: "success", messageId: <the id>, id}`, several
+  `{status: "success", results: [{recipient: <33 bytes>, messageId: <its id>}], id, ids}`. The client's
+  `messageId` is echoed, not kept. A batch is one step: its facts share a place's step number.
 - `listMessages` — one PAGE, as the standard server pages: the request's `limit` (default 1000, at most
   1000), `offset` (or its alias `skip`; at most 100000) and `messageId?`; the answer's `limit`, `offset`,
   `nextOffset` and `hasMore` (the stock client pages on `hasMore === true` and `nextOffset`). JSON
@@ -116,7 +124,8 @@ Payments are a later package: a step cannot take a payment yet (it has no wallet
   `notifications` box when the key set no permission for it; here a box with no permission costs 0, every
   box. A key blocks with -1.
 - **Hosted keys only.** The standard hosts every key; here a send to a key not hosted is 403
-  `ERR_ACCOUNT_REQUIRED`, and only a hosted key may set permissions (the reads are open).
+  `ERR_ACCOUNT_REQUIRED` (a batch naming one is refused whole), and only a hosted key may set permissions
+  (the reads are open).
 
 ## Configuration
 

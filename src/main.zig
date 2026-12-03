@@ -15,7 +15,7 @@
 //! The facts (`<box hex>` = the box's UTF-8 bytes in lower-case hex, so any box text makes one
 //! segment of a name):
 //!
-//!   messagebox/in/<recipient hex>/<box hex>   one per accepted send: {recipient, box, sender, body:
+//!   messagebox/in/<recipient hex>/<box hex>   one per recipient of an accepted send: {recipient, box, sender, body:
 //!                                             <CID of the body's dag-cbor block>, json?, nonce?,
 //!                                             subject?, at, request: <CID of the signed request>};
 //!                                             its CID is the message id
@@ -254,10 +254,16 @@ pub fn keyOf(a: Allocator, v: ?Value) ?[]const u8 {
 
 // ---------------------------------------------------------------- a message, read from the request
 
-/// A sendMessage request read: what the `in` fact keeps, and the body's block.
+/// The most recipients one send may name (the standard's `standard` profile; the stock client's own limit).
+pub const MAX_RECIPIENTS = 100;
+
+/// A sendMessage request read: what the `in` facts keep, and the body's block.
 pub const Message = struct {
     cbor: bool,
-    recipient: []const u8,
+    /// One or more (at most MAX_RECIPIENTS), distinct, in the request's order.
+    recipients: []const []const u8,
+    /// The client's messageId per recipient (the same order), when it sent them; echoed, not kept.
+    message_ids: ?[]const Value = null,
     box: []const u8,
     sender: []const u8,
     body: cbor.Block,
@@ -282,7 +288,32 @@ pub fn readMessage(a: Allocator, x: Value) !Read {
     const m = body.get("message") orelse return R.no(rb.cbor, 400, "ERR_MESSAGE_REQUIRED", "Please provide a valid message to send!");
     const box = std.mem.trim(u8, Value.str(m.get("messageBox")) orelse "", " ");
     if (box.len == 0 or box[0] == ':') return R.no(rb.cbor, 400, "ERR_INVALID_MESSAGEBOX", "Invalid message box.");
-    const recipient = keyOf(a, m.get("recipient")) orelse return R.no(rb.cbor, 400, "ERR_INVALID_RECIPIENT_KEY", "Invalid recipient key.");
+
+    // The recipients: `recipients`, else `recipient` — a key or a list of keys (the standard's
+    // sendMessage.ts normalizeRecipients, canonicalizeRecipients, normalizeMessageIds).
+    const given: ?Value = blk: {
+        if (m.get("recipients")) |r| if (r != .null) break :blk r;
+        if (m.get("recipient")) |r| if (r != .null) break :blk r;
+        break :blk null;
+    };
+    const raw = given orelse return R.no(rb.cbor, 400, "ERR_RECIPIENT_REQUIRED", "Missing recipient(s). Provide \"recipient\" or \"recipients\".");
+    const named_keys: []const Value = if (raw == .array) raw.array else &.{raw};
+    if (named_keys.len == 0 or named_keys.len > MAX_RECIPIENTS) return R.no(rb.cbor, 400, "ERR_TOO_MANY_RECIPIENTS", "A message may include at most 100 recipients.");
+    const recipients = try a.alloc([]const u8, named_keys.len);
+    for (named_keys, recipients) |v, *r| r.* = keyOf(a, v) orelse return R.no(rb.cbor, 400, "ERR_INVALID_RECIPIENT_KEY", "Invalid recipient key.");
+    for (recipients, 0..) |r, i| for (recipients[0..i]) |o| if (eql(u8, r, o))
+        return R.no(rb.cbor, 400, "ERR_DUPLICATE_RECIPIENT", "Each recipient may appear only once in a batch.");
+    var message_ids: ?[]const Value = null;
+    if (m.get("messageId")) |mid| if (mid != .null) {
+        const ids: []const Value = if (mid == .array) mid.array else try a.dupe(Value, &.{mid});
+        if (recipients.len > 1 and ids.len == 1)
+            return R.no(rb.cbor, 400, "ERR_MESSAGEID_COUNT_MISMATCH", try std.fmt.allocPrint(a, "Provided 1 messageId for {d} recipients. Provide one messageId per recipient (same order).", .{recipients.len}));
+        if (ids.len != recipients.len)
+            return R.no(rb.cbor, 400, "ERR_MESSAGEID_COUNT_MISMATCH", try std.fmt.allocPrint(a, "Recipients ({d}) and messageId count ({d}) must match.", .{ recipients.len, ids.len }));
+        for (ids) |id| if (!isExactText(Value.str(id) orelse "", MAX_MESSAGE_ID_BYTES))
+            return R.no(rb.cbor, 400, "ERR_INVALID_MESSAGEID", "Each messageId must be an exact, control-free string of at most 256 bytes.");
+        message_ids = ids;
+    };
     const sender = Value.bytesOf(x.get("caller")) orelse return R.no(rb.cbor, 401, "ERR_AUTH_REQUIRED", "sendMessage needs an authenticated sender");
 
     // The body as dag-cbor: the bytes of a BRC-231 request (canonical), or a JSON body read as DAG-JSON.
@@ -301,22 +332,23 @@ pub fn readMessage(a: Allocator, x: Value) !Read {
         // A JSON value sent as it is: read as DAG-JSON through its text.
         break :blk dagjson.decode(a, try dagjson.encode(a, mb)) catch mb;
     };
-    if (m.get("signature")) |s| if (s != .null) return R.no(rb.cbor, 400, "ERR_SIGNED_MESSAGE", "A message carries no signature: the request's signature proves who sends it.");
-    var msg = Message{ .cbor = rb.cbor, .recipient = recipient, .box = box, .sender = sender, .body = try cbor.block(a, value), .json = !rb.cbor };
+    if (m.get("signature")) |sig| if (sig != .null) return R.no(rb.cbor, 400, "ERR_SIGNED_MESSAGE", "A message carries no signature: the request's signature proves who sends it.");
+    var msg = Message{ .cbor = rb.cbor, .recipients = recipients, .message_ids = message_ids, .box = box, .sender = sender, .body = try cbor.block(a, value), .json = !rb.cbor };
     if (rb.cbor and Value.bytesOf(m.get("nonce")) != null) {
         msg.nonce = m.get("nonce");
-        if (m.get("subject")) |s| if (s != .null) {
-            msg.subject = Value.cidOf(s) orelse return R.no(true, 400, "ERR_INVALID_SUBJECT", "The subject is not a CID.");
+        if (m.get("subject")) |sub| if (sub != .null) {
+            msg.subject = Value.cidOf(sub) orelse return R.no(true, 400, "ERR_INVALID_SUBJECT", "The subject is not a CID.");
         };
     }
     return .{ .ok = msg };
 }
 
-/// The `in` fact a send emits (the kernel adds `kind` and `app`): its record's CID is the message id.
-pub fn inEmit(a: Allocator, msg: Message, at: i128, request: ?[]const u8) !Value {
+/// The `in` fact a send emits for one recipient (the kernel adds `kind` and `app`): its record's CID
+/// is that recipient's message id.
+pub fn inEmit(a: Allocator, msg: Message, recipient: []const u8, at: i128, request: ?[]const u8) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string(try inName(a, msg.recipient, msg.box)));
-    try m.put("recipient", .{ .bytes = msg.recipient });
+    try m.put("event", cbor.string(try inName(a, recipient, msg.box)));
+    try m.put("recipient", .{ .bytes = recipient });
     try m.put("box", cbor.string(msg.box));
     try m.put("sender", .{ .bytes = msg.sender });
     try m.put("body", cbor.cidv(msg.body.cid));
@@ -328,26 +360,30 @@ pub fn inEmit(a: Allocator, msg: Message, at: i128, request: ?[]const u8) !Value
     return m.value();
 }
 
-/// send's answer for a kept message (`id` the `in` fact's CID): BRC-33's (JSON) or BRC-231's (dag-cbor).
-pub fn sentAnswer(a: Allocator, msg: Message, id: []const u8, x: Value) !Resp {
-    const id_text = try cid.format(a, id);
+/// send's answer for a kept message (`ids` its `in` facts' CIDs, one per recipient, in order):
+/// BRC-33's (JSON: a result per recipient, echoing the client's messageId) or BRC-231's (dag-cbor:
+/// one recipient its id; several a result each).
+pub fn sentAnswer(a: Allocator, msg: Message, ids: []const []const u8) !Resp {
+    const texts = try a.alloc(Value, ids.len);
+    for (ids, texts) |id, *t| t.* = cbor.string(try cid.format(a, id));
     var ok = cbor.MapBuilder.init(a);
     try ok.put("status", cbor.string("success"));
-    if (msg.cbor) {
-        try ok.put("messageId", cbor.string(id_text));
+    if (msg.cbor and ids.len == 1) {
+        try ok.put("messageId", texts[0]);
     } else {
-        try ok.put("message", cbor.string("Your message has been sent to 1 recipient(s)."));
-        // The stock client checks its own messageId comes back; `id` is the message's id here.
-        const rb = try requestBody(a, x);
-        const m: Value = if (rb.v) |v| v.get("message") orelse .null else .null;
-        var one = cbor.MapBuilder.init(a);
-        try one.put("recipient", cbor.string(try sk.hex(a, msg.recipient)));
-        try one.put("messageId", m.get("messageId") orelse cbor.string(id_text));
-        const results = try a.alloc(Value, 1);
-        results[0] = one.value();
+        if (!msg.cbor) try ok.put("message", cbor.string(try std.fmt.allocPrint(a, "Your message has been sent to {d} recipient(s).", .{ids.len})));
+        // The stock client checks its own messageId comes back for each recipient.
+        const results = try a.alloc(Value, ids.len);
+        for (msg.recipients, results, 0..) |r, *res, i| {
+            var one = cbor.MapBuilder.init(a);
+            try one.put("recipient", if (msg.cbor) Value{ .bytes = r } else cbor.string(try sk.hex(a, r)));
+            try one.put("messageId", if (msg.cbor or msg.message_ids == null) texts[i] else msg.message_ids.?[i]);
+            res.* = one.value();
+        }
         try ok.put("results", .{ .array = results });
     }
-    try ok.put("id", cbor.string(id_text));
+    try ok.put("id", texts[0]);
+    if (ids.len > 1) try ok.put("ids", .{ .array = texts });
     return .{ .status = 200, .cbor = msg.cbor, .body = ok.value() };
 }
 
@@ -364,9 +400,20 @@ fn hosted(a: Allocator, in: Value, arg: Value) !Value {
         .ok => |m| m,
         .refused => |r| return check.reject(a, r.status, r.code, r.description),
     };
-    if (!try isHosted(a, try indexRecord(a), msg.recipient, selfKey(in)))
-        return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", "No mailbox for that recipient here.");
-    return check.pass(a, .{});
+    return hostedAnswer(a, try indexRecord(a), msg.recipients, selfKey(in));
+}
+
+/// The check's answer: every recipient hosted here, else 403 ERR_ACCOUNT_REQUIRED naming those that
+/// are not (the whole send refused, nothing logged).
+pub fn hostedAnswer(a: Allocator, index: ?Value, recipients: []const []const u8, self: []const u8) !Value {
+    var missing: std.ArrayList(u8) = .empty;
+    for (recipients) |r| if (!try isHosted(a, index, r, self)) {
+        if (missing.items.len > 0) try missing.appendSlice(a, ", ");
+        try missing.appendSlice(a, try sk.hex(a, r));
+    };
+    if (missing.items.len == 0) return check.pass(a, .{});
+    if (recipients.len == 1) return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", "No mailbox for that recipient here.");
+    return check.reject(a, 403, "ERR_ACCOUNT_REQUIRED", try std.fmt.allocPrint(a, "No mailbox here for: {s}.", .{missing.items}));
 }
 
 /// The check of the rows that manage a hosted key's own mailbox (permissions/set, registerDevice,
@@ -386,7 +433,7 @@ fn allowed(a: Allocator, arg: Value) !Value {
         .ok => |m| m,
         .refused => |r| return check.reject(a, r.status, r.code, r.description),
     };
-    return permissions.allowed(a, &.{msg.recipient}, msg.box, msg.sender);
+    return permissions.allowed(a, msg.recipients, msg.box, msg.sender);
 }
 
 // ---------------------------------------------------------------- send (a step)
@@ -400,10 +447,11 @@ fn send(a: Allocator, in: Value, args: Value) !Resp {
         .ok => |m| m,
         .refused => |r| return r.resp(a),
     };
-    // The body's block and the one fact: the message is the fact.
+    // The body's block (once) and one fact per recipient: the message is the fact.
     try sk.putBlock(msg.body.cid, msg.body.bytes);
-    const id = try sk.emitEvent(a, try inEmit(a, msg, atOf(in), Value.cidOf(args.get("request"))));
-    return sentAnswer(a, msg, id, args);
+    const ids = try a.alloc([]const u8, msg.recipients.len);
+    for (msg.recipients, ids) |r, *id| id.* = try sk.emitEvent(a, try inEmit(a, msg, r, atOf(in), Value.cidOf(args.get("request"))));
+    return sentAnswer(a, msg, ids);
 }
 
 // ---------------------------------------------------------------- the event index
@@ -891,15 +939,16 @@ test "send: a JSON message read; its in fact; its answer echoes the client's mes
     const arg = try testArg(a, "application/json", body, bob);
     const msg = (try readMessage(a, arg)).ok;
     try testing.expectEqualStrings("inbox", msg.box);
-    try testing.expectEqualSlices(u8, sk.unhex(a, alice_hex).?, msg.recipient);
+    try testing.expectEqual(@as(usize, 1), msg.recipients.len);
+    try testing.expectEqualSlices(u8, sk.unhex(a, alice_hex).?, msg.recipients[0]);
     try testing.expectEqualSlices(u8, bob, msg.sender);
     try testing.expect(msg.json and !msg.cbor);
     try testing.expectEqualStrings("hi", Value.str((try cbor.decode(a, msg.body.bytes)).get("text")).?);
 
     const req = try cbor.cidOfValue(a, cbor.string("the request"));
-    const f = try inEmit(a, msg, 1_790_000_000_250, req);
+    const f = try inEmit(a, msg, msg.recipients[0], 1_790_000_000_250, req);
     try testing.expectEqualStrings("messagebox/in/" ++ alice_hex ++ "/696e626f78", Value.str(f.get("event")).?);
-    try testing.expectEqualSlices(u8, msg.recipient, Value.bytesOf(f.get("recipient")).?);
+    try testing.expectEqualSlices(u8, msg.recipients[0], Value.bytesOf(f.get("recipient")).?);
     try testing.expectEqualStrings("inbox", Value.str(f.get("box")).?);
     try testing.expectEqualSlices(u8, bob, Value.bytesOf(f.get("sender")).?);
     try testing.expectEqualSlices(u8, msg.body.cid, Value.cidOf(f.get("body")).?);
@@ -909,7 +958,7 @@ test "send: a JSON message read; its in fact; its answer echoes the client's mes
     for ([_][]const u8{ "kind", "app", "nonce", "subject" }) |k| try testing.expect(f.get(k) == null);
 
     const id = try cbor.cidOfValue(a, f);
-    const r = try (try sentAnswer(a, msg, id, arg)).value(a);
+    const r = try (try sentAnswer(a, msg, &.{id})).value(a);
     try testing.expectEqual(@as(i128, 200), Value.intOf(r.get("status")).?);
     try testing.expectEqualStrings("application/json", Value.str(r.get("type")).?);
     const j = try dagjson.decode(a, Value.bytesOf(r.get("body")).?);
@@ -920,7 +969,8 @@ test "send: a JSON message read; its in fact; its answer echoes the client's mes
     // No messageId sent: the id stands in for it.
     const plain = "{\"message\":{\"recipient\":\"" ++ alice_hex ++ "\",\"messageBox\":\"inbox\",\"body\":\"x\"}}";
     const arg2 = try testArg(a, "application/json", plain, bob);
-    const j2 = try dagjson.decode(a, Value.bytesOf((try (try sentAnswer(a, (try readMessage(a, arg2)).ok, id, arg2)).value(a)).get("body")).?);
+    const j2 = try dagjson.decode(a, Value.bytesOf((try (try sentAnswer(a, (try readMessage(a, arg2)).ok, &.{id})).value(a)).get("body")).?);
+    try testing.expect(j2.get("ids") == null);
     try testing.expectEqualStrings(try cid.format(a, id), Value.str(j2.get("results").?.array[0].get("messageId")).?);
 }
 
@@ -969,10 +1019,10 @@ test "send: a BRC-231 message — the body's bytes kept; a nonce kept as today; 
     const msg = (try readMessage(a, arg)).ok;
     try testing.expect(msg.cbor and !msg.json);
     try testing.expectEqualSlices(u8, inner, msg.body.bytes);
-    const f = try inEmit(a, msg, 0, null);
+    const f = try inEmit(a, msg, msg.recipients[0], 0, null);
     try testing.expect(f.get("json") == null and f.get("nonce") == null);
     const id = try cbor.cidOfValue(a, f);
-    const r = try (try sentAnswer(a, msg, id, arg)).value(a);
+    const r = try (try sentAnswer(a, msg, &.{id})).value(a);
     try testing.expectEqualStrings("application/cbor", Value.str(r.get("type")).?);
     const b = try cbor.decode(a, Value.bytesOf(r.get("body")).?);
     try testing.expectEqualStrings(try cid.format(a, id), Value.str(b.get("messageId")).?);
@@ -980,7 +1030,8 @@ test "send: a BRC-231 message — the body's bytes kept; a nonce kept as today; 
 
     try mm.put("nonce", .{ .bytes = &[_]u8{ 1, 2, 3 } });
     const arg2 = try testArg(a, "application/cbor", try cbor.encode(a, try kv(a, &.{.{ .key = "message", .value = mm.value() }})), sk.unhex(a, bob_hex).?);
-    const f2 = try inEmit(a, (try readMessage(a, arg2)).ok, 0, null);
+    const m2 = (try readMessage(a, arg2)).ok;
+    const f2 = try inEmit(a, m2, m2.recipients[0], 0, null);
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, Value.bytesOf(f2.get("nonce")).?);
     try testing.expect(f2.get("json") == null);
 }
@@ -1117,6 +1168,88 @@ test "listed: a JSON item and a CBOR item, as each client reads them" {
     try testing.expectEqualSlices(u8, bytes, Value.bytesOf(cb.get("body")).?);
     try testing.expectEqualStrings("inbox", Value.str(cb.get("message").?.get("box")).?);
     try testing.expectEqualStrings(try cid.format(a, c), Value.str(cb.get("messageId")).?);
+}
+
+test "send: a batch — recipients and their messageIds, each refusal of the standard, the answers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bob = sk.unhex(a, bob_hex).?;
+    const two = "[\"" ++ alice_hex ++ "\",\"" ++ self_hex ++ "\"]";
+    const body = "{\"message\":{\"recipients\":" ++ two ++ ",\"messageBox\":\"news\",\"body\":\"hello\",\"messageId\":[\"m1\",\"m2\"]}}";
+    const arg = try testArg(a, "application/json", body, bob);
+    const msg = (try readMessage(a, arg)).ok;
+    try testing.expectEqual(@as(usize, 2), msg.recipients.len);
+    try testing.expectEqualSlices(u8, sk.unhex(a, self_hex).?, msg.recipients[1]);
+    // One in fact per recipient, each its own name; the same body block.
+    const f0 = try inEmit(a, msg, msg.recipients[0], 1, null);
+    const f1 = try inEmit(a, msg, msg.recipients[1], 1, null);
+    try testing.expectEqualStrings("messagebox/in/" ++ self_hex ++ "/6e657773", Value.str(f1.get("event")).?);
+    try testing.expectEqualSlices(u8, Value.cidOf(f0.get("body")).?, Value.cidOf(f1.get("body")).?);
+    const ids = [_][]const u8{ try cbor.cidOfValue(a, f0), try cbor.cidOfValue(a, f1) };
+    const j = try dagjson.decode(a, Value.bytesOf((try (try sentAnswer(a, msg, &ids)).value(a)).get("body")).?);
+    try testing.expectEqualStrings("Your message has been sent to 2 recipient(s).", Value.str(j.get("message")).?);
+    const rs = j.get("results").?.array;
+    try testing.expectEqual(@as(usize, 2), rs.len);
+    try testing.expectEqualStrings(self_hex, Value.str(rs[1].get("recipient")).?);
+    try testing.expectEqualStrings("m2", Value.str(rs[1].get("messageId")).?);
+    try testing.expectEqualStrings(try cid.format(a, ids[1]), Value.str(j.get("ids").?.array[1]).?);
+    // `recipient` as a list takes the same path; no messageIds: the ids stand in.
+    const plain = "{\"message\":{\"recipient\":" ++ two ++ ",\"messageBox\":\"news\",\"body\":\"hello\"}}";
+    const pm = (try readMessage(a, try testArg(a, "application/json", plain, bob))).ok;
+    const jp = try dagjson.decode(a, Value.bytesOf((try (try sentAnswer(a, pm, &ids)).value(a)).get("body")).?);
+    try testing.expectEqualStrings(try cid.format(a, ids[0]), Value.str(jp.get("results").?.array[0].get("messageId")).?);
+    // A BRC-231 batch: a result per recipient, the key as bytes.
+    var mm = cbor.MapBuilder.init(a);
+    const keys = [_]Value{ .{ .bytes = sk.unhex(a, alice_hex).? }, .{ .bytes = sk.unhex(a, self_hex).? } };
+    try mm.put("recipients", .{ .array = &keys });
+    try mm.put("messageBox", cbor.string("news"));
+    try mm.put("body", .{ .bytes = try cbor.encode(a, cbor.int(1)) });
+    const cm = (try readMessage(a, try testArg(a, "application/cbor", try cbor.encode(a, try kv(a, &.{.{ .key = "message", .value = mm.value() }})), bob))).ok;
+    const cb = try cbor.decode(a, Value.bytesOf((try (try sentAnswer(a, cm, &ids)).value(a)).get("body")).?);
+    try testing.expect(cb.get("message") == null and cb.get("messageId") == null);
+    try testing.expectEqualSlices(u8, sk.unhex(a, self_hex).?, Value.bytesOf(cb.get("results").?.array[1].get("recipient")).?);
+    try testing.expectEqualStrings(try cid.format(a, ids[1]), Value.str(cb.get("results").?.array[1].get("messageId")).?);
+
+    const R = struct {
+        fn code(al: Allocator, b: []const u8) ![]const u8 {
+            return (try readMessage(al, try testArg(al, "application/json", b, sk.unhex(al, bob_hex).?))).refused.code;
+        }
+    };
+    try testing.expectEqualStrings("ERR_RECIPIENT_REQUIRED", try R.code(a, "{\"message\":{\"messageBox\":\"news\",\"body\":\"x\"}}"));
+    try testing.expectEqualStrings("ERR_TOO_MANY_RECIPIENTS", try R.code(a, "{\"message\":{\"recipients\":[],\"messageBox\":\"news\",\"body\":\"x\"}}"));
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(a, "{\"message\":{\"messageBox\":\"news\",\"body\":\"x\",\"recipients\":[");
+    for (0..101) |i| {
+        if (i > 0) try many.append(a, ',');
+        try many.appendSlice(a, "\"" ++ alice_hex ++ "\"");
+    }
+    try many.appendSlice(a, "]}}");
+    try testing.expectEqualStrings("ERR_TOO_MANY_RECIPIENTS", try R.code(a, many.items));
+    try testing.expectEqualStrings("ERR_INVALID_RECIPIENT_KEY", try R.code(a, "{\"message\":{\"recipients\":[\"" ++ alice_hex ++ "\",7],\"messageBox\":\"news\",\"body\":\"x\"}}"));
+    try testing.expectEqualStrings("ERR_DUPLICATE_RECIPIENT", try R.code(a, "{\"message\":{\"recipients\":[\"" ++ alice_hex ++ "\",\"" ++ alice_hex ++ "\"],\"messageBox\":\"news\",\"body\":\"x\"}}"));
+    const mism = (try readMessage(a, try testArg(a, "application/json", "{\"message\":{\"recipients\":" ++ two ++ ",\"messageBox\":\"news\",\"body\":\"x\",\"messageId\":\"m1\"}}", bob))).refused;
+    try testing.expectEqualStrings("ERR_MESSAGEID_COUNT_MISMATCH", mism.code);
+    try testing.expectEqualStrings("Provided 1 messageId for 2 recipients. Provide one messageId per recipient (same order).", mism.description);
+    try testing.expectEqualStrings("ERR_MESSAGEID_COUNT_MISMATCH", try R.code(a, "{\"message\":{\"recipients\":" ++ two ++ ",\"messageBox\":\"news\",\"body\":\"x\",\"messageId\":[\"a\",\"b\",\"c\"]}}"));
+    try testing.expectEqualStrings("ERR_INVALID_MESSAGEID", try R.code(a, "{\"message\":{\"recipients\":" ++ two ++ ",\"messageBox\":\"news\",\"body\":\"x\",\"messageId\":[\"a\",\" b\"]}}"));
+}
+
+test "hostedAnswer: every recipient hosted, else the whole send refused naming those that are not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const alice = sk.unhex(a, alice_hex).?;
+    const bob = sk.unhex(a, bob_hex).?;
+    const self = sk.unhex(a, self_hex).?;
+    const idx = try testIndex(a, &.{alice_hex});
+    try testing.expect((try hostedAnswer(a, idx, &.{alice}, self)).get("pass") != null);
+    const one = (try hostedAnswer(a, idx, &.{bob}, self)).get("reject").?;
+    try testing.expectEqualStrings("ERR_ACCOUNT_REQUIRED", Value.str(one.get("code")).?);
+    try testing.expectEqualStrings("No mailbox for that recipient here.", Value.str(one.get("reason")).?);
+    const some = (try hostedAnswer(a, idx, &.{ alice, bob, self }, self)).get("reject").?;
+    try testing.expectEqual(@as(i128, 403), Value.intOf(some.get("status")).?);
+    try testing.expectEqualStrings("No mailbox here for: " ++ bob_hex ++ ", " ++ self_hex ++ ".", Value.str(some.get("reason")).?);
 }
 
 test "isExactText: the standard's exact, control-free, bounded text" {
