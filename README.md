@@ -3,7 +3,7 @@
 The hosted BRC-33 / BRC-231 messagebox for a [skein](https://github.com/shruggr/skein) instance on
 skein `next`: one instance keeps a messagebox for every key it hosts. In a host instance the hosted keys
 are the registered handles (skein-onboard records each in `onboard/index`), and a handle's messagebox URL
-is the instance's own URL plus `/messagebox` (`https://accounts.1sat.app/messagebox`). Version **0.2.0**.
+is the instance's own URL plus `/messagebox` (`https://accounts.1sat.app/messagebox`). Version **0.3.0**.
 
 LOCAL ONLY on `next`: the SDK is a path dependency (`../wt-skein-sdk-next`, skein-sdk's `next` worktree).
 
@@ -36,7 +36,7 @@ kernel checks the signature, and the signer's key is the caller.
 |---|---|---|---|
 | `POST /messagebox/sendMessage` | request, `user`, check `messagebox.hosted` | step `send` | the body's block put, one `in` fact emitted; answered with its CID |
 | `POST /messagebox/acknowledgeMessage` | request, `user` | step `acknowledge` | each id looked up; the caller's own `in` facts, grouped by box; one `ack` fact per box |
-| `POST /messagebox/listMessages` | read, `user` | `list` | the caller's box from the event index; nothing written |
+| `POST /messagebox/listMessages` | read, `user` | `list` | a page of the caller's box from the event index; nothing written |
 
 - **`hosted`** (the check, before anything is logged): the request's message is read (any 400 `send` would
   give is given here), and the recipient must be a key of the configured index's record and not this
@@ -54,10 +54,21 @@ As BRC-33 (JSON) or, for an `application/cbor` request, BRC-231 (dag-cbor):
 - `sendMessage` — JSON `{status: "success", message, results: [{recipient, messageId: <the client's
   messageId, else the id>}], id}`; CBOR `{status: "success", messageId: <the id>, id}`. The client's
   `messageId` is echoed, not kept.
-- `listMessages` — JSON `{status: "success", messages: [{messageId, body: <DAG-JSON text of {message:
-  <body>}>, sender: <hex>, createdAt, updatedAt}]}`; CBOR `{status: "success", messages: [{messageId,
-  body: <bytes>, sender: <33 bytes>, message: <the in fact record>}]}`. Oldest first; no paging (the
-  request's paging fields are ignored).
+- `listMessages` — one PAGE, as the standard server pages: the request's `limit` (default 1000, at most
+  1000), `offset` (or its alias `skip`; at most 100000) and `messageId?`; the answer's `limit`, `offset`,
+  `nextOffset` and `hasMore` (the stock client pages on `hasMore === true` and `nextOffset`). JSON
+  `{status: "success", messages: [{messageId, body: <DAG-JSON text of {message: <body>}>, sender: <hex>,
+  createdAt, updatedAt}], limit, offset, nextOffset, hasMore}`; CBOR `{status: "success", messages:
+  [{messageId, body: <bytes>, sender: <33 bytes>, message: <the in fact record>}], limit, offset,
+  nextOffset, hasMore}`. Oldest first. The offset counts the messages still listed (an acknowledged one is
+  not), as the standard's does (it deletes them). A page is also cut at 8 MiB of answer; the oldest alone
+  over it is 413 `ERR_MESSAGE_RESPONSE_TOO_LARGE`. The box must be exact text (no white space at either
+  end, no control character, at most 128 bytes): blank 400 `ERR_MESSAGEBOX_REQUIRED`, else 400
+  `ERR_INVALID_MESSAGEBOX`; 400 `ERR_INVALID_LIMIT`, `ERR_INVALID_OFFSET`, `ERR_INVALID_MESSAGE_ID`. The
+  default limit is the same for a BRC-231 request, which names none (1sat-sdk's relay lists one page: a box
+  with more than 1000 unacknowledged messages lists the oldest 1000 until some are acknowledged).
+  A page reads one backward step (the ack) and `offset + limit + 1 + |above|` index rows after the floor:
+  its cost follows the page, not the box's history. With `messageId`, the box's backlog is read.
 - `acknowledgeMessage` — `{status: "success"}`; 400 `ERR_INVALID_MESSAGE_ID`, `ERR_INVALID_ACKNOWLEDGMENT`.
 
 ## Configuration

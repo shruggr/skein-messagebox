@@ -379,21 +379,38 @@ pub fn stateOf(a: Allocator, rec: ?Value) !BoxState {
     return .{ .floor = r.get("floor") orelse .null, .above = above.items };
 }
 
-/// The latest ack fact of a box (one backward step in the index), as its state.
-fn latestState(a: Allocator, name: []const u8) !BoxState {
+/// The latest fact of a name (one backward step in the index), or null.
+pub fn latest(a: Allocator, name: []const u8) !?Placed {
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(name));
     try q.put("latest", .{ .bool = true });
-    const rows = try sk.events(a, q.value());
-    if (rows != .array or rows.array.len == 0) return .{};
-    return stateOf(a, rows.array[rows.array.len - 1].get("record"));
+    const rows = try placedOf(a, try sk.events(a, q.value()));
+    return if (rows.len == 0) null else rows[rows.len - 1];
 }
 
-/// The box's `in` facts after `floor` (all of them when it is null), oldest first.
-fn inRows(a: Allocator, name: []const u8, floor: Value) ![]Placed {
+/// The last fact of every name a prefix starts (`events {prefix, latest: true}`), oldest first. It
+/// reads every fact under the prefix (the kernel reads a prefix whole), so a caller names a prefix
+/// that only one key's own requests write under.
+pub fn latestUnder(a: Allocator, prefix: []const u8) ![]Placed {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("prefix", cbor.string(prefix));
+    try q.put("latest", .{ .bool = true });
+    return placedOf(a, try sk.events(a, q.value()));
+}
+
+/// The latest ack fact of a box (one backward step in the index), as its state.
+fn latestState(a: Allocator, name: []const u8) !BoxState {
+    const p = (try latest(a, name)) orelse return .{};
+    return stateOf(a, p.record);
+}
+
+/// The box's `in` facts after `floor` (all of them when it is null), oldest first; the first `limit`
+/// only when one is given (one forward range of that many keys in the index).
+fn inRows(a: Allocator, name: []const u8, floor: Value, limit: ?usize) ![]Placed {
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(name));
     if (floor != .null) try q.put("after", floor);
+    if (limit) |l| try q.put("limit", cbor.int(l));
     return placedOf(a, try sk.events(a, q.value()));
 }
 
@@ -514,7 +531,7 @@ fn acknowledge(a: Allocator, in: Value, args: Value) !Resp {
     var any = false;
     for (groups.items) |g| {
         const prev = try latestState(a, try ackName(a, caller, g.box));
-        const rows = try inRows(a, try inName(a, caller, g.box), prev.floor);
+        const rows = try inRows(a, try inName(a, caller, g.box), prev.floor, null);
         const st = try ackState(a, prev.floor, rows, prev.above, g.ids.items);
         if (st.acked.len == 0) continue;
         _ = try sk.emitEvent(a, try ackEmit(a, caller, g.box, st, atOf(in), Value.cidOf(args.get("request"))));
@@ -526,24 +543,155 @@ fn acknowledge(a: Allocator, in: Value, args: Value) !Resp {
 
 // ---------------------------------------------------------------- list (a read: nothing written)
 
+/// The standard server's list limits (its `standard` profile: default and largest page, largest
+/// offset, the answer's byte budget; message-box-server config/resources.ts).
+pub const LIST_DEFAULT_LIMIT: i128 = 1000;
+pub const LIST_MAX_LIMIT: i128 = 1000;
+pub const LIST_MAX_OFFSET: i128 = 100_000;
+pub const LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_BOX_BYTES = 128;
+pub const MAX_MESSAGE_ID_BYTES = 256;
+
+/// ECMAScript WhiteSpace + LineTerminator (what JavaScript's trim() removes).
+fn isJsSpace(c: u21) bool {
+    return switch (c) {
+        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => true,
+        0x2000...0x200a => true,
+        else => false,
+    };
+}
+
+/// The standard's "exact, control-free" text (message-box-server security/messageFields.ts
+/// isExactBoundedText): not empty, at most `max` UTF-8 bytes, no white space at either end, no C0/C1
+/// control character.
+pub fn isExactText(s: []const u8, max: usize) bool {
+    if (s.len == 0 or s.len > max) return false;
+    const view = std.unicode.Utf8View.init(s) catch return false;
+    var it = view.iterator();
+    var first = true;
+    var last: u21 = 0;
+    while (it.nextCodepoint()) |c| {
+        if (c <= 0x1f or (c >= 0x7f and c <= 0x9f)) return false;
+        if (first and isJsSpace(c)) return false;
+        first = false;
+        last = c;
+    }
+    return !isJsSpace(last);
+}
+
+/// Whether a JSON value counts as null or blank text (the standard's `value == null || value.trim() === ''`).
+fn isBlank(v: ?Value) bool {
+    const x = v orelse return true;
+    if (x == .null) return true;
+    const s = Value.str(x) orelse return false;
+    var it = (std.unicode.Utf8View.init(s) catch return false).iterator();
+    while (it.nextCodepoint()) |c| if (!isJsSpace(c)) return false;
+    return true;
+}
+
+/// A request's paging: `limit` (default LIST_DEFAULT_LIMIT), `offset` (or its alias `skip`).
+pub const Paging = struct { limit: usize, offset: usize };
+
+/// The listMessages paging fields read as the standard reads them (listMessages.ts parseListPagination),
+/// or the refusal.
+pub fn pagingOf(body: Value) union(enum) { ok: Paging, refused: struct { code: []const u8, description: []const u8 } } {
+    const o = body.get("offset");
+    const s = body.get("skip");
+    const given = struct {
+        fn f(v: ?Value) ?Value {
+            const x = v orelse return null;
+            return if (x == .null) null else x;
+        }
+    }.f;
+    if (given(o) != null and given(s) != null and !cbor.eql(given(o).?, given(s).?))
+        return .{ .refused = .{ .code = "ERR_INVALID_OFFSET", .description = "offset and skip must match when both are provided." } };
+    const limit: i128 = if (given(body.get("limit"))) |l| (Value.intOf(l) orelse -1) else LIST_DEFAULT_LIMIT;
+    const offset: i128 = if (given(o) orelse given(s)) |x| (Value.intOf(x) orelse -1) else 0;
+    if (limit < 1 or limit > LIST_MAX_LIMIT) return .{ .refused = .{ .code = "ERR_INVALID_LIMIT", .description = "limit must be an integer between 1 and 1000." } };
+    if (offset < 0 or offset > LIST_MAX_OFFSET) return .{ .refused = .{ .code = "ERR_INVALID_OFFSET", .description = "offset must be an integer between 0 and 100000." } };
+    return .{ .ok = .{ .limit = @intCast(limit), .offset = @intCast(offset) } };
+}
+
+/// A page of a box's list: the rows after the floor less `above`, from `offset`, at most `limit`.
+/// `more`: a listed row remains after them.
+pub const Window = struct { rows: []const Placed, more: bool };
+
+pub fn window(a: Allocator, rows: []const Placed, above: []const []const u8, p: Paging) !Window {
+    const listed_rows = try backlog(a, rows, above);
+    if (p.offset >= listed_rows.len) return .{ .rows = &.{}, .more = false };
+    const end = @min(listed_rows.len, p.offset + p.limit);
+    return .{ .rows = listed_rows[p.offset..end], .more = end < listed_rows.len };
+}
+
+/// How many of the items (their encoded sizes, oldest first) fit the answer's byte budget, counted as
+/// the standard counts it (256 to start, each item's encoding plus one); null when the first alone
+/// does not fit.
+pub fn fit(sizes: []const usize, budget: usize) ?usize {
+    var used: usize = 256;
+    for (sizes, 0..) |n, i| {
+        if (used + n + 1 > budget) return if (i == 0) null else i;
+        used += n + 1;
+    }
+    return sizes.len;
+}
+
+/// How many index rows a page needs read: offset + limit + 1 + |above| (at most |above| of them are
+/// acknowledged, so the read holds the page and tells whether one more listed row exists).
+pub fn readSize(p: Paging, above: usize) usize {
+    return p.offset + p.limit + 1 + above;
+}
+
 fn list(a: Allocator, arg: Value) !Resp {
     const rb = try requestBody(a, arg);
     const body = rb.v orelse return failure(a, rb.cbor, 400, "ERR_BAD_BODY", "The body is not dag-cbor or JSON.");
-    const box = Value.str(body.get("messageBox")) orelse return failure(a, rb.cbor, 400, "ERR_MESSAGEBOX_REQUIRED", "Please provide the name of a valid MessageBox!");
     // A caller lists only what is addressed to its own key.
-    const caller = Value.bytesOf(arg.get("caller")) orelse return failure(a, rb.cbor, 401, "ERR_AUTH_REQUIRED", "listMessages needs an authenticated caller");
-    var out: std.ArrayList(Value) = .empty;
-    if (box.len > 0) {
-        const st = try latestState(a, try ackName(a, caller, box));
-        for (try backlog(a, try inRows(a, try inName(a, caller, box), st.floor), st.above)) |r| {
-            const bc = Value.cidOf(r.record.get("body")) orelse continue;
-            const sender = Value.bytesOf(r.record.get("sender")) orelse continue;
-            try out.append(a, try listed(a, rb.cbor, r.cid, r.record, try sk.getBytes(a, bc), sender, Value.intOf(r.record.get("at")) orelse 0));
-        }
+    const caller = Value.bytesOf(arg.get("caller")) orelse return failure(a, rb.cbor, 401, "ERR_AUTHENTICATION_REQUIRED", "Authentication required.");
+    // The standard's checks, in its order (listMessages.ts:363-398).
+    const mb = body.get("messageBox");
+    if (isBlank(mb)) return failure(a, rb.cbor, 400, "ERR_MESSAGEBOX_REQUIRED", "Please provide the name of a valid MessageBox!");
+    const box = Value.str(mb) orelse return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGEBOX", "MessageBox name must be a string!");
+    if (!isExactText(box, MAX_BOX_BYTES)) return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGEBOX", "MessageBox names must be exact, control-free strings of at most 128 bytes.");
+    const mid: ?Value = if (body.get("messageId")) |x| (if (x == .null) null else x) else null;
+    if (mid) |x| if (!isExactText(Value.str(x) orelse "", MAX_MESSAGE_ID_BYTES))
+        return failure(a, rb.cbor, 400, "ERR_INVALID_MESSAGE_ID", "messageId must be an exact bounded control-free string.");
+    const p = switch (pagingOf(body)) {
+        .ok => |x| x,
+        .refused => |r| return failure(a, rb.cbor, 400, r.code, r.description),
+    };
+
+    const st = try latestState(a, try ackName(a, caller, box));
+    const name = try inName(a, caller, box);
+    const rows: []const Placed = if (mid) |x| blk: {
+        // One message: its row among the box's rows after the floor (none when it is not a CID).
+        const want = cid.parse(a, Value.str(x).?) catch break :blk &.{};
+        var one: std.ArrayList(Placed) = .empty;
+        for (try inRows(a, name, st.floor, null)) |r| if (eql(u8, r.cid, want)) try one.append(a, r);
+        break :blk one.items;
+    } else try inRows(a, name, st.floor, readSize(p, st.above.len));
+    const w = try window(a, rows, st.above, p);
+
+    var items: std.ArrayList(Value) = .empty;
+    var sizes: std.ArrayList(usize) = .empty;
+    for (w.rows) |r| {
+        const bc = Value.cidOf(r.record.get("body")) orelse continue;
+        const sender = Value.bytesOf(r.record.get("sender")) orelse continue;
+        const item = try listed(a, rb.cbor, r.cid, r.record, try sk.getBytes(a, bc), sender, Value.intOf(r.record.get("at")) orelse 0);
+        try items.append(a, item);
+        try sizes.append(a, (if (rb.cbor) try cbor.encode(a, item) else try dagjson.encode(a, item)).len);
+        // Past the budget: no need to read further.
+        const f = fit(sizes.items, LIST_MAX_BYTES);
+        if (f == null or f.? < sizes.items.len) break;
     }
+    const n = fit(sizes.items, LIST_MAX_BYTES) orelse
+        return failure(a, rb.cbor, 413, "ERR_MESSAGE_RESPONSE_TOO_LARGE", "The oldest message exceeds the configured listing response budget.");
+    const more = w.more or n < items.items.len;
     var res = cbor.MapBuilder.init(a);
     try res.put("status", cbor.string("success"));
-    try res.put("messages", .{ .array = out.items });
+    try res.put("messages", .{ .array = items.items[0..n] });
+    try res.put("limit", cbor.int(p.limit));
+    try res.put("offset", cbor.int(p.offset));
+    try res.put("nextOffset", cbor.int(p.offset + n));
+    try res.put("hasMore", .{ .bool = more });
     return .{ .status = 200, .cbor = rb.cbor, .body = res.value() };
 }
 
@@ -916,6 +1064,76 @@ test "listed: a JSON item and a CBOR item, as each client reads them" {
     try testing.expectEqualSlices(u8, bytes, Value.bytesOf(cb.get("body")).?);
     try testing.expectEqualStrings("inbox", Value.str(cb.get("message").?.get("box")).?);
     try testing.expectEqualStrings(try cid.format(a, c), Value.str(cb.get("messageId")).?);
+}
+
+test "isExactText: the standard's exact, control-free, bounded text" {
+    try testing.expect(isExactText("inbox", 128));
+    try testing.expect(isExactText("box two", 128));
+    try testing.expect(isExactText("\u{e9}t\u{e9}", 128));
+    try testing.expect(!isExactText("", 128));
+    try testing.expect(!isExactText(" inbox", 128));
+    try testing.expect(!isExactText("inbox\t", 128));
+    try testing.expect(!isExactText("in\x01box", 128));
+    try testing.expect(!isExactText("in\u{85}box", 128)); // a C1 control
+    try testing.expect(!isExactText("inbox\u{a0}", 128)); // JS trim() removes U+00A0
+    try testing.expect(!isExactText("\xff", 128));
+    try testing.expect(isExactText("a" ** 128, 128));
+    try testing.expect(!isExactText("a" ** 129, 128));
+}
+
+test "pagingOf: the defaults, the alias, the bounds, as the standard" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const P = struct {
+        fn of(al: Allocator, json: []const u8) !@TypeOf(pagingOf(.null)) {
+            return pagingOf((try requestBody(al, try testArg(al, "application/json", json, null))).v.?);
+        }
+    };
+    const d = (try P.of(a, "{\"messageBox\":\"x\"}")).ok;
+    try testing.expectEqual(@as(usize, 1000), d.limit);
+    try testing.expectEqual(@as(usize, 0), d.offset);
+    try testing.expectEqual(@as(usize, 5), (try P.of(a, "{\"skip\":5,\"limit\":2}")).ok.offset);
+    try testing.expectEqual(@as(usize, 5), (try P.of(a, "{\"offset\":5,\"skip\":5}")).ok.offset);
+    try testing.expectEqualStrings("ERR_INVALID_OFFSET", (try P.of(a, "{\"offset\":5,\"skip\":4}")).refused.code);
+    try testing.expectEqualStrings("ERR_INVALID_LIMIT", (try P.of(a, "{\"limit\":0}")).refused.code);
+    try testing.expectEqualStrings("ERR_INVALID_LIMIT", (try P.of(a, "{\"limit\":1001}")).refused.code);
+    try testing.expectEqualStrings("ERR_INVALID_LIMIT", (try P.of(a, "{\"limit\":2.5}")).refused.code);
+    try testing.expectEqualStrings("ERR_INVALID_OFFSET", (try P.of(a, "{\"offset\":100001}")).refused.code);
+    try testing.expectEqualStrings("ERR_INVALID_OFFSET", (try P.of(a, "{\"offset\":-1}")).refused.code);
+    try testing.expectEqual(@as(usize, 100000), (try P.of(a, "{\"offset\":100000,\"limit\":1000}")).ok.offset);
+}
+
+test "window: the listed rows from the offset, at most the limit, and whether more remain" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try testRows(a); // m0…m4
+    const above = [_][]const u8{ rows[1].cid, rows[3].cid }; // listed: m0, m2, m4
+    const w0 = try window(a, &rows, &above, .{ .limit = 2, .offset = 0 });
+    try testing.expectEqual(@as(usize, 2), w0.rows.len);
+    try testing.expectEqualSlices(u8, rows[0].cid, w0.rows[0].cid);
+    try testing.expectEqualSlices(u8, rows[2].cid, w0.rows[1].cid);
+    try testing.expect(w0.more);
+    const w1 = try window(a, &rows, &above, .{ .limit = 2, .offset = 2 });
+    try testing.expectEqual(@as(usize, 1), w1.rows.len);
+    try testing.expectEqualSlices(u8, rows[4].cid, w1.rows[0].cid);
+    try testing.expect(!w1.more);
+    const w2 = try window(a, &rows, &above, .{ .limit = 2, .offset = 3 });
+    try testing.expectEqual(@as(usize, 0), w2.rows.len);
+    try testing.expect(!w2.more);
+    try testing.expect(!(try window(a, &rows, &above, .{ .limit = 3, .offset = 0 })).more);
+    // The read a page needs: enough rows for the page and one more, past every acknowledged one.
+    try testing.expectEqual(@as(usize, 2 + 2 + 1 + 2), readSize(.{ .limit = 2, .offset = 2 }, above.len));
+    const short = try window(a, rows[0..readSize(.{ .limit = 1, .offset = 0 }, above.len)], &above, .{ .limit = 1, .offset = 0 });
+    try testing.expect(short.more);
+}
+
+test "fit: the byte budget counted as the standard counts it" {
+    try testing.expectEqual(@as(?usize, 3), fit(&.{ 10, 10, 10 }, 1000));
+    try testing.expectEqual(@as(?usize, 1), fit(&.{ 500, 500 }, 256 + 501 + 100));
+    try testing.expectEqual(@as(?usize, null), fit(&.{2000}, 1000));
+    try testing.expectEqual(@as(?usize, 0), fit(&.{}, 1000));
 }
 
 test "the manifest: the three rows, nothing the kernel does not take" {

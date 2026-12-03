@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "messagebox",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "programs": {
     "messagebox": "bin/messagebox.wasm"
   },
@@ -31,5 +31,5 @@
       "handler": "messagebox.list"
     }
   ],
-  "description": "The hosted BRC-33 / BRC-231 messagebox (skein next, event-first): one instance keeps a messagebox for every key in the record of the head config.messagebox.index (onboard/index). Its storage is facts, no head: a message is the fact messagebox/in/<recipient hex>/<box as hex of its UTF-8> (its CID the message id); an acknowledgment is the fact messagebox/ack/<recipient hex>/<box hex>, carrying the box's state after it: floor, the place of the NEWEST message such that it and every message before it in the box are acknowledged (null when there is none), and above, the acknowledged ids after the floor. A box's list is exactly its in facts after the floor (events {name, after: floor}) less above. POST /messagebox/sendMessage (signed, role user; the check messagebox.hosted: the recipient hosted here, else 403 ERR_ACCOUNT_REQUIRED, nothing logged) emits one in fact; POST /messagebox/acknowledgeMessage (signed, role user) emits one ack fact per box it acknowledged something in; POST /messagebox/listMessages (signed read, role user) answers the caller's box from the event index. JSON (BRC-33) or dag-cbor (BRC-231, application/cbor)."
+  "description": "The hosted BRC-33 / BRC-231 messagebox (skein next, event-first): one instance keeps a messagebox for every key in the record of the head config.messagebox.index (onboard/index). Its storage is facts, no head: a message is the fact messagebox/in/<recipient hex>/<box as hex of its UTF-8> (its CID the message id); an acknowledgment is the fact messagebox/ack/<recipient hex>/<box hex>, carrying the box's state after it: floor, the place of the NEWEST message such that it and every message before it in the box are acknowledged (null when there is none), and above, the acknowledged ids after the floor. A box's list is exactly its in facts after the floor (events {name, after: floor}) less above. POST /messagebox/sendMessage (signed, role user; the check messagebox.hosted: the recipient hosted here, else 403 ERR_ACCOUNT_REQUIRED, nothing logged) emits one in fact; POST /messagebox/acknowledgeMessage (signed, role user) emits one ack fact per box it acknowledged something in; POST /messagebox/listMessages (signed read, role user) answers a page of the caller's box (limit, offset; nextOffset, hasMore) from the event index. JSON (BRC-33) or dag-cbor (BRC-231, application/cbor)."
 }
