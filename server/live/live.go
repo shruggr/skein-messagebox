@@ -7,7 +7,7 @@
 //     go-messagebox-server's pkg/livesocket (one AuthSocket per connection, signing with the chosen
 //     instance's own key from Host.Keys).
 //   - The namespace is the messagebox URL's path: /messagebox under an instance's own host name, or
-//     /@<handle>/messagebox; the instance is chosen with front.InstanceOf, as the front chooses it.
+//     /@<handle>/messagebox; the instance is chosen with the Front's InstanceOf, as the front chooses it.
 //   - A socket may join only rooms of its own authenticated key (the join rule, rooms.go).
 //   - A message enters only as a signed HTTP request; a socket sendMessage is refused with an error
 //     ack, and the stock client then sends over HTTP at once.
@@ -31,7 +31,6 @@ import (
 	"github.com/bsv-blockchain/go-message-box-server/pkg/livesocket"
 	"github.com/zishang520/socket.io/servers/socket/v3"
 
-	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -142,11 +141,11 @@ func (s *Service) namespaceOK(name string) bool {
 	return ok
 }
 
-// instanceOf: the instance a connection names — the front's own rule (front.InstanceOf) over the
+// instanceOf: the instance a connection names — the front's own rule (Front.InstanceOf: path, the host-name table, the first label) over the
 // Host it connected with and its namespace, the rest of the namespace the app's Prefix, and an
 // instance record for the handle (as the front tests it).
 func (s *Service) instanceOf(hostname, nsp string) (string, bool) {
-	handle, base, ok := front.InstanceOf(hostname, nsp)
+	handle, base, ok := s.h.Front().InstanceOf(hostname, nsp)
 	if !ok || base > len(nsp) || nsp[base:] != Prefix {
 		return "", false
 	}
