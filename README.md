@@ -155,8 +155,11 @@ Payments are a later package: a step cannot take a payment yet (it has no wallet
 when `events {name: "<base>/<key hex>", latest: true}` has a row: the registration app installed in the same
 instance has a fact for it. skein-onboard emits `onboard/key/<key hex>` (`{handle, subject, at, request}`) in
 the FIRST step of a key's first accepted registration, so a key is hosted from that registration's commit,
-before (and whether or not) its handle certificate is ever issued; no fact un-hosts a key. Only the onboard app
-can emit under `onboard/`, and its registration checks that the key itself signed it. The record's fields are
+before (and whether or not) its handle certificate is ever issued; no fact un-hosts a key. It emits it too when
+the host imports a registration an earlier host on the same certifier key certified (`/onboard/imported`).
+Only the onboard app can emit under `onboard/`. A registration checks that the key itself signed it; an import
+checks that the handle certificate naming the key is signed by the host's certifier key, so the key fact rests
+on that certifier's attestation instead of the key's own signature. The record's fields are
 not read: one row means hosted. This instance's own key is never hosted. (The old `index`, a head, is no longer
 read; root cannot emit an app's facts, so hosting cannot be seeded by root.)
 
