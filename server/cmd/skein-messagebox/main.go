@@ -64,16 +64,17 @@ func cli(args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
-// defaultHome: SKEIN_HOME, else ~/.skein-next (as the stock binary).
+// defaultHome: SKEIN_HOME, else ~/.skein-messagebox: this host's own home, since each purpose-built skein host has
+// its own keys (the stock binary's is ~/.skein).
 func defaultHome() string {
 	if h := os.Getenv("SKEIN_HOME"); h != "" {
 		return h
 	}
 	d, err := os.UserHomeDir()
 	if err != nil {
-		return ".skein-next"
+		return ".skein-messagebox"
 	}
-	return filepath.Join(d, ".skein-next")
+	return filepath.Join(d, ".skein-messagebox")
 }
 
 // run: the flags and the signal handling are copied from skein's gohost/cmd/skein/main.go (run),
